@@ -1,0 +1,12 @@
+{
+  "name": "assistant-mise-au-point-etoile",
+  "version": "0.1.0",
+  "description": "Assistant de mise au point sur étoile pour appareil sans live view (analyse HFR/FWHM, courbe en V).",
+  "private": true,
+  "license": "UNLICENSED",
+  "scripts": {
+    "test": "node --test",
+    "test:rapide": "node --test tests/fit.test.js tests/detection.test.js tests/generateur.test.js",
+    "images": "node outils/generateur.js --sortie images-test --serie --cas"
+  }
+}

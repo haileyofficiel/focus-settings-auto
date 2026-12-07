@@ -1,0 +1,1386 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assistant de mise au point sur étoile</title>
+<style>
+  html, body { background: #000; color: #c00; font-family: system-ui, sans-serif; margin: 0; }
+  main { padding: 24px; font-size: 20px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Assistant de mise au point sur étoile</h1>
+  <p>Étape 1 : noyau de mesure. L'interface arrive à l'étape suivante.</p>
+</main>
+
+<!--
+  ======================================================================
+  NOYAU DE CALCUL
+  Les blocs « noyau-* » ne touchent ni au DOM ni à window : ils sont
+  exécutés tels quels par les tests sous Node (tests/charger.js) et
+  recopiés dans le Web Worker d'analyse.
+  ======================================================================
+-->
+
+<script id="noyau-fit">
+/* ===================================================================
+ * Module fit : moindres carrés non linéaires (Levenberg-Marquardt),
+ * profils d'étoile (Moffat, gaussienne) intégrés sur le pixel,
+ * courbe en V hyperbolique et consignes de mise au point.
+ * Fonctions pures, sans DOM.
+ * =================================================================== */
+var Fit = (function () {
+  'use strict';
+
+  // ---------------------------------------------------------------
+  // Algèbre linéaire sur de petites matrices (n ≤ 8), stockage ligne.
+  // ---------------------------------------------------------------
+
+  // Résout A·x = b par élimination de Gauss avec pivot partiel.
+  // Retourne null si la matrice est singulière.
+  function resoudre(A, b, n) {
+    const w = n + 1;
+    const M = new Float64Array(n * w);
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < n; j++) M[i * w + j] = A[i * n + j];
+      M[i * w + n] = b[i];
+    }
+    for (let c = 0; c < n; c++) {
+      let p = c, meilleur = Math.abs(M[c * w + c]);
+      for (let r = c + 1; r < n; r++) {
+        const v = Math.abs(M[r * w + c]);
+        if (v > meilleur) { meilleur = v; p = r; }
+      }
+      if (!(meilleur > 1e-300)) return null;
+      if (p !== c) {
+        for (let k = 0; k < w; k++) { const t = M[c * w + k]; M[c * w + k] = M[p * w + k]; M[p * w + k] = t; }
+      }
+      const piv = M[c * w + c];
+      for (let r = c + 1; r < n; r++) {
+        const f = M[r * w + c] / piv;
+        if (f === 0) continue;
+        for (let k = c; k < w; k++) M[r * w + k] -= f * M[c * w + k];
+      }
+    }
+    const x = new Float64Array(n);
+    for (let r = n - 1; r >= 0; r--) {
+      let s = M[r * w + n];
+      for (let k = r + 1; k < n; k++) s -= M[r * w + k] * x[k];
+      x[r] = s / M[r * w + r];
+      if (!isFinite(x[r])) return null;
+    }
+    return x;
+  }
+
+  // Inverse d'une matrice n×n par Gauss-Jordan. Retourne null si singulière.
+  function inverser(A, n) {
+    const w = 2 * n;
+    const M = new Float64Array(n * w);
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < n; j++) M[i * w + j] = A[i * n + j];
+      M[i * w + n + i] = 1;
+    }
+    for (let c = 0; c < n; c++) {
+      let p = c, meilleur = Math.abs(M[c * w + c]);
+      for (let r = c + 1; r < n; r++) {
+        const v = Math.abs(M[r * w + c]);
+        if (v > meilleur) { meilleur = v; p = r; }
+      }
+      if (!(meilleur > 1e-300)) return null;
+      if (p !== c) {
+        for (let k = 0; k < w; k++) { const t = M[c * w + k]; M[c * w + k] = M[p * w + k]; M[p * w + k] = t; }
+      }
+      const piv = M[c * w + c];
+      for (let k = 0; k < w; k++) M[c * w + k] /= piv;
+      for (let r = 0; r < n; r++) {
+        if (r === c) continue;
+        const f = M[r * w + c];
+        if (f === 0) continue;
+        for (let k = 0; k < w; k++) M[r * w + k] -= f * M[c * w + k];
+      }
+    }
+    const inv = new Float64Array(n * n);
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) inv[i * n + j] = M[i * w + n + j];
+    return inv;
+  }
+
+  function sommeCarres(r) {
+    let s = 0;
+    for (let i = 0; i < r.length; i++) s += r[i] * r[i];
+    return s;
+  }
+
+  // ---------------------------------------------------------------
+  // Levenberg-Marquardt générique.
+  //   fonction(p) -> { r: résidus (m), J: jacobien (m×n, ligne i = dr_i/dp) }
+  //   ou null si les paramètres sont hors domaine.
+  //   options.contraindre(p) : projette p dans le domaine admissible (en place).
+  // Retourne { p, cout, cov (JᵀJ)⁻¹ non mise à l'échelle, iterations, converge, m, n }.
+  // ---------------------------------------------------------------
+  function levenbergMarquardt(fonction, p0, options) {
+    const opt = Object.assign({ iterMax: 100, tolRel: 1e-9, tolPas: 1e-9, lambda0: 1e-3, contraindre: null }, options || {});
+    const n = p0.length;
+    let p = Float64Array.from(p0);
+    if (opt.contraindre) opt.contraindre(p);
+    let ev = fonction(p);
+    if (!ev) return null;
+    const m = ev.r.length;
+    let cout = sommeCarres(ev.r);
+    if (!isFinite(cout)) return null;
+    let lambda = opt.lambda0;
+    const A = new Float64Array(n * n), g = new Float64Array(n), Ad = new Float64Array(n * n), mg = new Float64Array(n);
+    let iter = 0, converge = false;
+
+    const normales = function (e) {
+      A.fill(0); g.fill(0);
+      const J = e.J, r = e.r;
+      for (let i = 0; i < m; i++) {
+        const o = i * n, ri = r[i];
+        for (let a = 0; a < n; a++) {
+          const ja = J[o + a];
+          if (ja === 0) continue;
+          g[a] += ja * ri;
+          for (let b = a; b < n; b++) A[a * n + b] += ja * J[o + b];
+        }
+      }
+      for (let a = 0; a < n; a++) for (let b = 0; b < a; b++) A[a * n + b] = A[b * n + a];
+    };
+
+    for (; iter < opt.iterMax; iter++) {
+      normales(ev);
+      for (let a = 0; a < n; a++) mg[a] = -g[a];
+      let accepte = false;
+      while (lambda < 1e12) {
+        Ad.set(A);
+        for (let a = 0; a < n; a++) Ad[a * n + a] += lambda * Math.max(A[a * n + a], 1e-12);
+        const d = resoudre(Ad, mg, n);
+        if (!d) { lambda *= 10; continue; }
+        const pn = new Float64Array(n);
+        for (let k = 0; k < n; k++) pn[k] = p[k] + d[k];
+        if (opt.contraindre) opt.contraindre(pn);
+        const evn = fonction(pn);
+        const cn = evn ? sommeCarres(evn.r) : Infinity;
+        if (isFinite(cn) && cn <= cout) {
+          const reduction = (cout - cn) / Math.max(cout, 1e-300);
+          let pasRel = 0;
+          for (let k = 0; k < n; k++) pasRel = Math.max(pasRel, Math.abs(pn[k] - p[k]) / (Math.abs(p[k]) + opt.tolPas));
+          p = pn; ev = evn; cout = cn;
+          lambda = Math.max(lambda / 3, 1e-12);
+          accepte = true;
+          if (reduction < opt.tolRel || pasRel < opt.tolPas) converge = true;
+          break;
+        }
+        lambda *= 4;
+      }
+      // Plus aucune descente possible : on est sur un minimum (local).
+      if (!accepte) { converge = true; break; }
+      if (converge) break;
+    }
+    normales(ev);
+    const cov = inverser(A, n);
+    return { p: Array.from(p), cout, cov, iterations: iter, converge, m, n };
+  }
+
+  // ---------------------------------------------------------------
+  // Profils d'étoile intégrés sur le pixel (quadrature de Gauss-Legendre 3×3).
+  // Convention : le pixel (i, j) couvre [i-0,5 ; i+0,5] × [j-0,5 ; j+0,5].
+  // ---------------------------------------------------------------
+  const GL_X = [-0.3872983346207417, 0, 0.3872983346207417];
+  const GL_W = [5 / 18, 8 / 18, 5 / 18];
+  // Sans intégration (grosses étoiles, FWHM ≥ 4 px) : un seul point au centre du pixel.
+  const C_X = [0], C_W = [1];
+  function noeuds(init) { return init && init.integrer === false ? [C_X, C_W] : [GL_X, GL_W]; }
+
+  // FWHM d'un profil de Moffat I = A·(1 + r²/α²)^(-β)
+  function fwhmMoffat(alpha, beta) { return 2 * alpha * Math.sqrt(Math.pow(2, 1 / beta) - 1); }
+  function alphaMoffat(fwhm, beta) { return fwhm / (2 * Math.sqrt(Math.pow(2, 1 / beta) - 1)); }
+  const FWHM_GAUSS = 2 * Math.sqrt(2 * Math.LN2); // FWHM = 2,3548·σ
+
+  // Ajuste un profil de Moffat circulaire sur une vignette (fond déjà soustrait,
+  // un fond résiduel constant est ajusté).
+  //   v : Float32Array/Float64Array l×h ; init : { x, y, A, fwhm, beta }
+  // Paramètres : p = [fond, A, xc, yc, α, β]
+  function ajusterMoffat(v, l, h, init) {
+    const m = l * h, n = 6;
+    const r = new Float64Array(m), J = new Float64Array(m * n);
+    const [NX, NW] = noeuds(init), nq = NX.length;
+    const f = function (p) {
+      const bg = p[0], A = p[1], xc = p[2], yc = p[3], al = p[4], be = p[5];
+      const ia2 = 1 / (al * al);
+      for (let j = 0; j < h; j++) {
+        for (let i = 0; i < l; i++) {
+          let s0 = 0, sx = 0, sy = 0, sa = 0, sb = 0;
+          for (let u = 0; u < nq; u++) {
+            const dx = i + NX[u] - xc;
+            for (let w = 0; w < nq; w++) {
+              const dy = j + NX[w] - yc, wt = NW[u] * NW[w];
+              const r2 = dx * dx + dy * dy, q = 1 + r2 * ia2, lq = Math.log(q);
+              const M0 = Math.exp(-be * lq), M1 = M0 / q;
+              const k = wt * 2 * be * M1 * ia2;
+              s0 += wt * M0; sx += k * dx; sy += k * dy; sa += k * r2 / al; sb -= wt * lq * M0;
+            }
+          }
+          const idx = j * l + i, o = idx * n;
+          r[idx] = bg + A * s0 - v[idx];
+          J[o] = 1; J[o + 1] = s0; J[o + 2] = A * sx; J[o + 3] = A * sy; J[o + 4] = A * sa; J[o + 5] = A * sb;
+        }
+      }
+      return { r, J };
+    };
+    const beta0 = init.beta || 3;
+    const p0 = [0, Math.max(init.A, 1e-12), init.x, init.y, alphaMoffat(Math.max(init.fwhm, 0.8), beta0), beta0];
+    const contraindre = function (p) {
+      if (p[1] < 1e-12) p[1] = 1e-12;
+      if (p[4] < 0.15) p[4] = 0.15; else if (p[4] > 60) p[4] = 60;
+      if (p[5] < 0.8) p[5] = 0.8; else if (p[5] > 30) p[5] = 30;
+      p[2] = Math.min(Math.max(p[2], 0), l - 1); p[3] = Math.min(Math.max(p[3], 0), h - 1);
+    };
+    const res = levenbergMarquardt(f, p0, { contraindre, iterMax: 40, tolRel: 1e-6 });
+    if (!res) return null;
+    const p = res.p;
+    return {
+      modele: 'moffat', fond: p[0], A: p[1], x: p[2], y: p[3], alpha: p[4], beta: p[5],
+      fwhm: fwhmMoffat(p[4], p[5]), converge: res.converge, cout: res.cout, iterations: res.iterations
+    };
+  }
+
+  // Ajuste une gaussienne circulaire. p = [fond, A, xc, yc, σ]
+  function ajusterGauss(v, l, h, init) {
+    const m = l * h, n = 5;
+    const r = new Float64Array(m), J = new Float64Array(m * n);
+    const [NX, NW] = noeuds(init), nq = NX.length;
+    const f = function (p) {
+      const bg = p[0], A = p[1], xc = p[2], yc = p[3], s = p[4];
+      const i2s2 = 1 / (2 * s * s);
+      for (let j = 0; j < h; j++) {
+        for (let i = 0; i < l; i++) {
+          let s0 = 0, sx = 0, sy = 0, ss = 0;
+          for (let u = 0; u < nq; u++) {
+            const dx = i + NX[u] - xc;
+            for (let w = 0; w < nq; w++) {
+              const dy = j + NX[w] - yc, wt = NW[u] * NW[w];
+              const r2 = dx * dx + dy * dy, G = wt * Math.exp(-r2 * i2s2);
+              s0 += G; sx += G * dx; sy += G * dy; ss += G * r2;
+            }
+          }
+          const idx = j * l + i, o = idx * n, is2 = 2 * i2s2;
+          r[idx] = bg + A * s0 - v[idx];
+          J[o] = 1; J[o + 1] = s0; J[o + 2] = A * sx * is2; J[o + 3] = A * sy * is2; J[o + 4] = A * ss * is2 / s;
+        }
+      }
+      return { r, J };
+    };
+    const p0 = [0, Math.max(init.A, 1e-12), init.x, init.y, Math.max(init.fwhm, 0.8) / FWHM_GAUSS];
+    const contraindre = function (p) {
+      if (p[1] < 1e-12) p[1] = 1e-12;
+      if (p[4] < 0.1) p[4] = 0.1; else if (p[4] > 50) p[4] = 50;
+      p[2] = Math.min(Math.max(p[2], 0), l - 1); p[3] = Math.min(Math.max(p[3], 0), h - 1);
+    };
+    const res = levenbergMarquardt(f, p0, { contraindre, iterMax: 40, tolRel: 1e-6 });
+    if (!res) return null;
+    const p = res.p;
+    return {
+      modele: 'gauss', fond: p[0], A: p[1], x: p[2], y: p[3], sigma: p[4],
+      fwhm: p[4] * FWHM_GAUSS, converge: res.converge, cout: res.cout, iterations: res.iterations
+    };
+  }
+
+  // FWHM d'une étoile : Moffat, avec repli sur une gaussienne si le Moffat
+  // diverge ou sort de son domaine physique (β hors [1 ; 25]).
+  function mesurerFWHM(v, l, h, init) {
+    const ok = function (a) {
+      return a && a.converge && isFinite(a.fwhm) && a.fwhm > 0.5 && a.fwhm < Math.max(l, h) &&
+        Math.abs(a.x - init.x) < 3 && Math.abs(a.y - init.y) < 3;
+    };
+    const mo = ajusterMoffat(v, l, h, init);
+    if (ok(mo) && mo.beta >= 1.0 && mo.beta <= 25) return mo;
+    const ga = ajusterGauss(v, l, h, init);
+    if (ok(ga)) return ga;
+    return null;
+  }
+
+  // ---------------------------------------------------------------
+  // Courbe en V : HFR(x) = √(a² + b²·(x − x0)²), a > 0, b > 0.
+  // points : [{ x, y, s }] avec s l'incertitude sur y (facultative).
+  // ---------------------------------------------------------------
+  function ajusterV(points, options) {
+    const opt = Object.assign({ plancherRelatif: 0.01 }, options || {});
+    const pts = (points || []).filter(function (q) { return q && isFinite(q.x) && isFinite(q.y) && q.y > 0; });
+    const m = pts.length;
+    if (m < 3) return null;
+    const xs = pts.map(function (q) { return q.x; }), ys = pts.map(function (q) { return q.y; });
+    const avecIncertitudes = pts.every(function (q) { return isFinite(q.s) && q.s > 0; });
+    // Poids : 1/σ², avec un plancher relatif pour qu'aucun point ne domine.
+    const sig = pts.map(function (q) {
+      if (!avecIncertitudes) return 1;
+      return Math.sqrt(q.s * q.s + Math.pow(opt.plancherRelatif * q.y, 2));
+    });
+    const xmin = Math.min.apply(null, xs), xmax = Math.max.apply(null, xs);
+    if (!(xmax > xmin)) return null;
+
+    const r = new Float64Array(m), J = new Float64Array(m * 3);
+    const f = function (p) {
+      const a = p[0], b = p[1], x0 = p[2];
+      for (let i = 0; i < m; i++) {
+        const d = xs[i] - x0, F = Math.sqrt(a * a + b * b * d * d);
+        if (!(F > 0)) return null;
+        const w = 1 / sig[i], o = i * 3;
+        r[i] = (F - ys[i]) * w;
+        J[o] = a / F * w; J[o + 1] = b * d * d / F * w; J[o + 2] = -b * b * d / F * w;
+      }
+      return { r, J };
+    };
+
+    // Plusieurs points de départ pour x0 (minimum mesuré, voisins, milieu) : on garde le meilleur.
+    let imin = 0;
+    for (let i = 1; i < m; i++) if (ys[i] < ys[imin]) imin = i;
+    const departs = [xs[imin], (xmin + xmax) / 2];
+    for (let i = 0; i < m; i++) if (i !== imin) departs.push((xs[i] + xs[imin]) / 2);
+    const ymin = ys[imin];
+    let meilleur = null;
+    for (const x0i of departs) {
+      const a0 = 0.9 * ymin;
+      const pentes = [];
+      for (let i = 0; i < m; i++) {
+        const dx = Math.abs(xs[i] - x0i);
+        if (dx > 1e-9 && ys[i] > a0) pentes.push(Math.sqrt(ys[i] * ys[i] - a0 * a0) / dx);
+      }
+      pentes.sort(function (u, v) { return u - v; });
+      const b0 = pentes.length ? pentes[pentes.length >> 1] : ymin / (xmax - xmin);
+      const res = levenbergMarquardt(f, [a0, Math.max(b0, 1e-6), x0i], {
+        iterMax: 200, tolRel: 1e-12,
+        contraindre: function (p) { p[0] = Math.abs(p[0]) || 1e-9; p[1] = Math.abs(p[1]) || 1e-9; }
+      });
+      if (res && (!meilleur || res.cout < meilleur.cout)) meilleur = res;
+    }
+    if (!meilleur || !meilleur.cov) return null;
+    const ddl = m - 3;
+    const chi2r = ddl > 0 ? meilleur.cout / ddl : NaN;
+    // Facteur d'échelle de la covariance : χ² réduit (au moins 1 : on ne
+    // réduit jamais l'incertitude sous celle des mesures). Sans incertitudes
+    // fournies, l'échelle vient uniquement des résidus.
+    let echelle;
+    if (!avecIncertitudes) echelle = ddl > 0 ? chi2r : NaN;
+    else echelle = ddl > 0 ? Math.max(1, chi2r) : 1;
+    const c = meilleur.cov;
+    const sd = function (k) { return Math.sqrt(Math.max(c[k * 3 + k] * echelle, 0)); };
+    const a = Math.abs(meilleur.p[0]), b = Math.abs(meilleur.p[1]), x0 = meilleur.p[2];
+    return {
+      a, b, x0,
+      sa: sd(0), sb: sd(1), sx0: sd(2),
+      chi2: meilleur.cout, chi2r, ddl, n: m,
+      converge: meilleur.converge,
+      dansPlage: x0 >= xmin && x0 <= xmax,
+      xmin, xmax,
+      evaluer: function (x) { return Math.sqrt(a * a + b * b * (x - x0) * (x - x0)); }
+    };
+  }
+
+  // ---------------------------------------------------------------
+  // Consigne de mise au point.
+  //   poses : [{ x, hfr, s }] dans l'ordre chronologique (poses valides)
+  //   reglages : { pas (repères), sensInfini (+1 si les positions croissantes
+  //                vont vers l'infini, -1 sinon), pointsMin (5), parCote (2) }
+  // Retourne { etat, message, detail, cible, delta, ajustement }.
+  //   etat ∈ 'vide' | 'exploration' | 'trouve' | 'valide'
+  // ---------------------------------------------------------------
+  function formaterNombre(v, dec) {
+    const d = dec === undefined ? 1 : dec;
+    let t = (Math.round(v * Math.pow(10, d)) / Math.pow(10, d)).toFixed(d);
+    if (d > 0) t = t.replace(/\.?0+$/, '');
+    if (t === '-0') t = '0';
+    return t.replace('.', ',');
+  }
+  function repere(v) { return Math.abs(v) >= 2 - 1e-9 ? 'repères' : 'repère'; }
+  function signe(v) { return v > 0 ? '+' : (v < 0 ? '−' : ''); }
+
+  function conseiller(poses, reglages) {
+    const R = Object.assign({ pas: 1, sensInfini: 1, pointsMin: 5, parCote: 2 }, reglages || {});
+    const pas = Math.abs(R.pas) || 1;
+    const valides = (poses || []).filter(function (q) { return q && isFinite(q.x) && isFinite(q.hfr) && q.hfr > 0; });
+    const n = valides.length;
+    const versOu = function (delta) { return (delta * R.sensInfini > 0) ? "vers l'infini" : 'vers le proche'; };
+    const tourner = function (delta) {
+      return 'Tournez de ' + signe(delta) + formaterNombre(Math.abs(delta)) + ' ' + repere(delta) + ' ' + versOu(delta);
+    };
+    if (n === 0) {
+      return { etat: 'vide', message: 'Prenez une première pose de test.', detail: '', cible: null, delta: null, ajustement: null };
+    }
+    const derniere = valides[n - 1];
+    const xAct = derniere.x;
+    const avantDerniere = n >= 2 ? valides[n - 2] : null;
+    const sensMarche = avantDerniere && derniere.x !== avantDerniere.x ? Math.sign(derniere.x - avantDerniere.x) : 1;
+
+    if (n === 1) {
+      const cible = xAct + pas;
+      return { etat: 'exploration', message: tourner(pas), detail: 'Il faut au moins ' + R.pointsMin + ' poses pour tracer la courbe en V.', cible, delta: pas, ajustement: null };
+    }
+
+    // Minimum mesuré et nombre de points de part et d'autre.
+    const tri = valides.slice().sort(function (u, v) { return u.x - v.x; });
+    let imin = 0;
+    for (let i = 1; i < tri.length; i++) if (tri[i].hfr < tri[imin].hfr) imin = i;
+    const xm = tri[imin].x, eps = 1e-9;
+    const gauche = tri.filter(function (q) { return q.x < xm - eps; }).length;
+    const droite = tri.filter(function (q) { return q.x > xm + eps; }).length;
+    const xminPts = tri[0].x, xmaxPts = tri[tri.length - 1].x;
+
+    const ajustement = n >= 3 ? ajusterV(tri.map(function (q) { return { x: q.x, y: q.hfr, s: q.s }; })) : null;
+    const regleOK = n >= R.pointsMin && gauche >= R.parCote && droite >= R.parCote;
+
+    if (regleOK && ajustement && ajustement.converge && ajustement.x0 >= xminPts - pas && ajustement.x0 <= xmaxPts + pas) {
+      const x0 = ajustement.x0, sx0 = ajustement.sx0;
+      const delta = x0 - xAct;
+      const tol = Math.max(sx0, 0.1 * pas);
+      const base = 'Mise au point trouvée à ' + formaterNombre(x0) + ' ± ' + formaterNombre(Math.max(sx0, 0.05), sx0 < 0.1 ? 2 : 1);
+      if (Math.abs(delta) <= tol) {
+        // Pose de validation : la dernière pose est sur l'optimum ; est-elle conforme à la courbe ?
+        const attendu = ajustement.a;
+        const valide = derniere.hfr <= attendu * 1.15 + (derniere.s || 0) * 2;
+        if (valide) {
+          return { etat: 'valide', message: base, detail: 'Réglage validé : HFR ' + formaterNombre(derniere.hfr, 2) + ' px (attendu ' + formaterNombre(attendu, 2) + ' px).', cible: x0, delta, ajustement };
+        }
+        return { etat: 'trouve', message: base, detail: 'Vous êtes sur la position optimale, mais le HFR (' + formaterNombre(derniere.hfr, 2) + ' px) dépasse le minimum attendu (' + formaterNombre(attendu, 2) + ' px) : jeu de la bague ou ciel changeant ? Refaites une pose.', cible: x0, delta, ajustement };
+      }
+      let detail;
+      if (avantDerniere && Math.sign(delta) === -sensMarche) {
+        detail = 'Dépassé : revenez de ' + formaterNombre(Math.abs(delta)) + ' ' + repere(delta) + ' ' + versOu(delta) + ', puis faites une pose de validation.';
+      } else {
+        detail = tourner(delta) + ' (position ' + formaterNombre(x0) + '), puis faites une pose de validation.';
+      }
+      return { etat: 'trouve', message: base, detail, cible: x0, delta, ajustement };
+    }
+
+    // Exploration : il manque des points d'un côté du minimum (ou au total).
+    let cote; // +1 : positions croissantes, -1 : décroissantes
+    const manqueD = droite < R.parCote, manqueG = gauche < R.parCote;
+    if (manqueD && !manqueG) cote = 1;
+    else if (manqueG && !manqueD) cote = -1;
+    else if (manqueD && manqueG) cote = (droite === gauche) ? sensMarche : (droite < gauche ? 1 : -1);
+    else cote = (droite < gauche) ? 1 : (gauche < droite ? -1 : sensMarche);
+    const cible = cote > 0 ? xmaxPts + pas : xminPts - pas;
+    const delta = cible - xAct;
+    let detail;
+    const manque = Math.max(0, R.pointsMin - n);
+    const besoin = [];
+    if (manque > 0) besoin.push('encore ' + manque + ' pose' + (manque > 1 ? 's' : ''));
+    if (manqueG || manqueD) besoin.push(R.parCote + ' poses de chaque côté du minimum');
+    detail = besoin.length ? 'Il faut ' + besoin.join(' et ') + '.' : '';
+    if (ajustement && ajustement.converge && gauche >= 1 && droite >= 1) {
+      detail += ' Optimum provisoire vers ' + formaterNombre(ajustement.x0) + '.';
+    }
+    let message = tourner(delta);
+    if (avantDerniere && derniere.hfr > avantDerniere.hfr && Math.sign(delta) === -sensMarche) {
+      message = 'Dépassé : ' + message.charAt(0).toLowerCase() + message.slice(1);
+    }
+    return { etat: 'exploration', message, detail: detail.trim(), cible, delta, ajustement };
+  }
+
+  // Tendance entre deux poses : 'mieux', 'pire' ou 'stable' (écart non significatif).
+  function tendance(precedente, actuelle) {
+    if (!precedente || !actuelle || !(precedente.hfr > 0) || !(actuelle.hfr > 0)) return null;
+    const d = actuelle.hfr - precedente.hfr;
+    const s = Math.sqrt(Math.pow(precedente.s || 0, 2) + Math.pow(actuelle.s || 0, 2));
+    const seuil = Math.max(2 * s, 0.02 * precedente.hfr);
+    if (d < -seuil) return 'mieux';
+    if (d > seuil) return 'pire';
+    return 'stable';
+  }
+
+  return {
+    resoudre, inverser, levenbergMarquardt,
+    ajusterMoffat, ajusterGauss, mesurerFWHM, fwhmMoffat, alphaMoffat, FWHM_GAUSS,
+    ajusterV, conseiller, tendance, formaterNombre
+  };
+})();
+</script>
+
+<script id="noyau-analyse">
+/* ===================================================================
+ * Module analyse : mesure de la netteté des étoiles sur une image.
+ * Entrée : pixels RGBA 8 bits (sRGB) ou luminance linéaire.
+ * Fonctions pures, sans DOM ; utilisées par le Web Worker et par les tests.
+ * Dépend de Fit (bloc noyau-fit).
+ * =================================================================== */
+var Analyse = (function () {
+  'use strict';
+
+  // Valeurs par défaut (voir PARAMETRES.md). Les distances sont en pixels et
+  // valent pour une étoile nette ; avec le rayon adaptatif, elles sont
+  // multipliées par l'échelle e = R / rayonHFR (≥ 1).
+  const DEFAUTS = {
+    tuile: 64,               // taille des tuiles du fond de ciel
+    seuilSigma: 5,           // détection : fond + k·σ
+    aireMin: 3,              // taille minimale d'une composante (px)
+    aireMax: 400,            // taille maximale (px), × e²
+    niveauSaturation: 250,   // canal 8 bits ≥ ce niveau : pixel saturé
+    plateauNiveau: 230,      // plateau de plus de N px au niveau du pic, au-delà de ce niveau : saturé
+    plateauPixels: 2,
+    elongationMax: 1.6,      // rapport des axes (moments d'ordre 2)
+    bordMin: 20,             // distance minimale au bord, × e
+    voisinMin: 15,           // distance minimale au plus proche voisin, × e
+    demiFenetre: 10,         // fenêtre du centroïde 21×21, × e
+    iterCentroide: 3,
+    rayonHFR: 10,            // rayon du disque de mesure du HFR
+    rayonAdaptatif: true,    // R = max(rayonHFR, facteurRayon × HFR médian)
+    facteurRayon: 3,
+    nMeilleures: 30,         // N meilleures étoiles (rapport signal sur bruit)
+    ponctualiteMax: 0.55,    // part du flux 3×3 dans le pixel central au-delà de laquelle c'est un pixel chaud
+    piqueRelatifMin: 0.5,    // HFR < 0,5 × HFR médian des étoiles brillantes : trop piqué pour être une étoile
+    chromaMin: 0.2,          // petite source dont un canal porte presque tout le signal : pixel chaud (photosite unique)
+    mesurerFWHM: true,
+    nFWHM: 15,               // FWHM ajustée sur les nFWHM étoiles retenues les plus brillantes
+    maxComposantes: 100000,  // au-delà : image trop bruitée ou seuil trop bas
+    profilAvecApercu: true
+  };
+
+  const maintenant = (typeof performance !== 'undefined' && performance.now) ? function () { return performance.now(); } : function () { return Date.now(); };
+
+  // Table sRGB 8 bits -> linéaire
+  const LUT = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const c = i / 255;
+    LUT[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  }
+  function lineaireVersSRGB(v) {
+    const c = v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
+    return Math.max(0, Math.min(1, c));
+  }
+
+  // Luminance linéaire (Rec. 709) et canal maximal (pour la saturation).
+  function luminanceDepuisRGBA(rgba, l, h) {
+    const n = l * h;
+    const lum = new Float32Array(n), maxc = new Uint8Array(n);
+    for (let i = 0, k = 0; i < n; i++, k += 4) {
+      const r = rgba[k], g = rgba[k + 1], b = rgba[k + 2];
+      lum[i] = 0.2126 * LUT[r] + 0.7152 * LUT[g] + 0.0722 * LUT[b];
+      maxc[i] = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    }
+    return { lum, maxc };
+  }
+
+  // ---------------------------------------------------------------
+  // Statistiques robustes
+  // ---------------------------------------------------------------
+
+  // k-ième plus petit élément des n premiers de a (modifie a). Quickselect.
+  function selection(a, n, k) {
+    let g = 0, d = n - 1;
+    while (d > g) {
+      const pivot = a[(g + d) >> 1];
+      let i = g, j = d;
+      while (i <= j) {
+        while (a[i] < pivot) i++;
+        while (a[j] > pivot) j--;
+        if (i <= j) { const t = a[i]; a[i] = a[j]; a[j] = t; i++; j--; }
+      }
+      if (k <= j) d = j; else if (k >= i) g = i; else break;
+    }
+    return a[k];
+  }
+  // Médiane des n premiers éléments de a (modifie a).
+  function medianeEnPlace(a, n) {
+    if (n <= 0) return NaN;
+    const h = n >> 1;
+    const m1 = selection(a, n, h);
+    if (n & 1) return m1;
+    // le plus grand des éléments d'indice < h
+    let m0 = -Infinity;
+    for (let i = 0; i < h; i++) if (a[i] > m0) m0 = a[i];
+    return 0.5 * (m0 + m1);
+  }
+  function mediane(tab) {
+    const a = Float64Array.from(tab);
+    return medianeEnPlace(a, a.length);
+  }
+  // Écart robuste : 1,4826 × MAD
+  function ecartRobuste(tab, med) {
+    const m = med === undefined ? mediane(tab) : med;
+    const a = new Float64Array(tab.length);
+    for (let i = 0; i < tab.length; i++) a[i] = Math.abs(tab[i] - m);
+    return 1.4826 * medianeEnPlace(a, a.length);
+  }
+
+  // ---------------------------------------------------------------
+  // Fond de ciel : médiane et 1,4826·MAD par tuiles, avec une passe
+  // d'écrêtage symétrique à 3σ (étoiles), puis filtre médian 3×3 sur la
+  // grille (tuiles contaminées par une étoile brillante).
+  // ---------------------------------------------------------------
+  function filtreMedianGrille(g, nx, ny) {
+    const out = new Float32Array(nx * ny), tmp = new Float64Array(9);
+    for (let j = 0; j < ny; j++) {
+      for (let i = 0; i < nx; i++) {
+        let k = 0;
+        for (let dj = -1; dj <= 1; dj++) {
+          const jj = j + dj;
+          if (jj < 0 || jj >= ny) continue;
+          for (let di = -1; di <= 1; di++) {
+            const ii = i + di;
+            if (ii < 0 || ii >= nx) continue;
+            tmp[k++] = g[jj * nx + ii];
+          }
+        }
+        out[j * nx + i] = medianeEnPlace(tmp, k);
+      }
+    }
+    return out;
+  }
+
+  function fondDeCiel(lum, l, h, tuile) {
+    const nx = Math.ceil(l / tuile), ny = Math.ceil(h / tuile);
+    const med = new Float32Array(nx * ny), sig = new Float32Array(nx * ny);
+    const tmp = new Float32Array(tuile * tuile), dev = new Float32Array(tuile * tuile);
+    const pasEch = tuile >= 32 ? 2 : 1; // sous-échantillonnage : ~1000 valeurs par tuile suffisent
+    for (let ty = 0; ty < ny; ty++) {
+      const y0 = ty * tuile, y1 = Math.min(h, y0 + tuile);
+      for (let tx = 0; tx < nx; tx++) {
+        const x0 = tx * tuile, x1 = Math.min(l, x0 + tuile);
+        let n = 0;
+        for (let y = y0; y < y1; y += pasEch) {
+          const o = y * l;
+          for (let x = x0; x < x1; x += pasEch) tmp[n++] = lum[o + x];
+        }
+        let m = medianeEnPlace(tmp, n);
+        for (let i = 0; i < n; i++) dev[i] = Math.abs(tmp[i] - m);
+        let s = 1.4826 * medianeEnPlace(dev, n);
+        // Passe d'écrêtage symétrique (les étoiles tirent la médiane vers le haut)
+        if (s > 0) {
+          let k = 0;
+          const lo = m - 3 * s, hi = m + 3 * s;
+          for (let i = 0; i < n; i++) { const v = tmp[i]; if (v >= lo && v <= hi) dev[k++] = v; }
+          if (k > n / 2) {
+            m = medianeEnPlace(dev, k);
+            for (let i = 0; i < k; i++) dev[i] = Math.abs(dev[i] - m);
+            s = 1.4826 * medianeEnPlace(dev, k);
+          }
+        }
+        // Plancher : en JPEG 8 bits, la MAD peut valoir 0 sur un ciel très
+        // sombre ou lissé. On prend alors l'écart-type des valeurs proches de la
+        // médiane, au minimum un demi-pas de quantification.
+        const niveau = Math.round(lineaireVersSRGB(Math.max(m, 0)) * 255);
+        const pasQ = LUT[Math.min(255, niveau + 1)] - LUT[Math.max(0, niveau)];
+        if (s < 0.5 * pasQ) {
+          let s1 = 0, s2 = 0, k = 0;
+          for (let y = y0; y < y1; y += pasEch) {
+            const o = y * l;
+            for (let x = x0; x < x1; x += pasEch) {
+              const v = lum[o + x] - m;
+              if (Math.abs(v) <= 4 * pasQ) { s1 += v; s2 += v * v; k++; }
+            }
+          }
+          const sd = k > 1 ? Math.sqrt(Math.max(0, s2 / k - (s1 / k) * (s1 / k))) : 0;
+          s = Math.max(sd, 0.5 * pasQ);
+        }
+        med[ty * nx + tx] = m;
+        sig[ty * nx + tx] = s;
+      }
+    }
+    return { nx, ny, tuile, med: filtreMedianGrille(med, nx, ny), sig: filtreMedianGrille(sig, nx, ny) };
+  }
+
+  // Interpolation bilinéaire de la grille au point (x, y).
+  function grilleEn(grille, g, x, y) {
+    const c = (g.tuile - 1) / 2;
+    let fx = (x - c) / g.tuile, fy = (y - c) / g.tuile;
+    fx = fx < 0 ? 0 : (fx > g.nx - 1 ? g.nx - 1 : fx);
+    fy = fy < 0 ? 0 : (fy > g.ny - 1 ? g.ny - 1 : fy);
+    const i0 = Math.floor(fx), j0 = Math.floor(fy);
+    const i1 = Math.min(i0 + 1, g.nx - 1), j1 = Math.min(j0 + 1, g.ny - 1);
+    const wx = fx - i0, wy = fy - j0;
+    return (grille[j0 * g.nx + i0] * (1 - wx) + grille[j0 * g.nx + i1] * wx) * (1 - wy) +
+      (grille[j1 * g.nx + i0] * (1 - wx) + grille[j1 * g.nx + i1] * wx) * wy;
+  }
+
+  // Image résiduelle (luminance - fond) et masque de détection (> k·σ).
+  function residuEtMasque(lum, l, h, fond, k) {
+    const n = l * h;
+    const res = new Float32Array(n), masque = new Uint8Array(n);
+    const c = (fond.tuile - 1) / 2, nx = fond.nx;
+    const i0x = new Int32Array(l), i1x = new Int32Array(l), wxx = new Float32Array(l);
+    for (let x = 0; x < l; x++) {
+      let fx = (x - c) / fond.tuile;
+      fx = fx < 0 ? 0 : (fx > nx - 1 ? nx - 1 : fx);
+      i0x[x] = Math.floor(fx); i1x[x] = Math.min(i0x[x] + 1, nx - 1); wxx[x] = fx - i0x[x];
+    }
+    const colB = new Float32Array(nx), colS = new Float32Array(nx);
+    for (let y = 0; y < h; y++) {
+      let fy = (y - c) / fond.tuile;
+      fy = fy < 0 ? 0 : (fy > fond.ny - 1 ? fond.ny - 1 : fy);
+      const j0 = Math.floor(fy), j1 = Math.min(j0 + 1, fond.ny - 1), wy = fy - j0;
+      for (let i = 0; i < nx; i++) {
+        colB[i] = fond.med[j0 * nx + i] * (1 - wy) + fond.med[j1 * nx + i] * wy;
+        colS[i] = k * (fond.sig[j0 * nx + i] * (1 - wy) + fond.sig[j1 * nx + i] * wy);
+      }
+      const o = y * l;
+      for (let x = 0; x < l; x++) {
+        const a = i0x[x], b = i1x[x], w = wxx[x];
+        const v = lum[o + x] - (colB[a] * (1 - w) + colB[b] * w);
+        res[o + x] = v;
+        if (v > colS[a] * (1 - w) + colS[b] * w) masque[o + x] = 1;
+      }
+    }
+    return { res, masque };
+  }
+
+  // ---------------------------------------------------------------
+  // Composantes connexes (8 voisins) par remplissage avec pile.
+  // ---------------------------------------------------------------
+  function composantes(res, masque, maxc, l, h, P) {
+    let pile = new Int32Array(1 << 14);
+    let pix = new Int32Array(1 << 16), nPix = 0;
+    const comps = [];
+    let nTotal = 0, nPetites = 0;
+    const n = l * h;
+    for (let i0 = 0; i0 < n; i0++) {
+      if (masque[i0] !== 1) continue;
+      masque[i0] = 2;
+      let sp = 0;
+      pile[sp++] = i0;
+      const debut = nPix;
+      let aire = 0, flux = 0, pic = -Infinity, ipic = i0, sx = 0, sy = 0, nsat = 0;
+      while (sp > 0) {
+        const p = pile[--sp];
+        if (nPix >= pix.length) { const t = new Int32Array(pix.length * 2); t.set(pix); pix = t; }
+        pix[nPix++] = p;
+        const v = res[p];
+        const y = (p / l) | 0, x = p - y * l;
+        aire++; flux += v; sx += v * x; sy += v * y;
+        if (v > pic) { pic = v; ipic = p; }
+        if (maxc && maxc[p] >= P.niveauSaturation) nsat++;
+        const xg = x > 0, xd = x < l - 1, yh = y > 0, yb = y < h - 1;
+        if (sp + 8 >= pile.length) { const t = new Int32Array(pile.length * 2); t.set(pile); pile = t; }
+        if (yh) {
+          const q = p - l;
+          if (masque[q] === 1) { masque[q] = 2; pile[sp++] = q; }
+          if (xg && masque[q - 1] === 1) { masque[q - 1] = 2; pile[sp++] = q - 1; }
+          if (xd && masque[q + 1] === 1) { masque[q + 1] = 2; pile[sp++] = q + 1; }
+        }
+        if (xg && masque[p - 1] === 1) { masque[p - 1] = 2; pile[sp++] = p - 1; }
+        if (xd && masque[p + 1] === 1) { masque[p + 1] = 2; pile[sp++] = p + 1; }
+        if (yb) {
+          const q = p + l;
+          if (masque[q] === 1) { masque[q] = 2; pile[sp++] = q; }
+          if (xg && masque[q - 1] === 1) { masque[q - 1] = 2; pile[sp++] = q - 1; }
+          if (xd && masque[q + 1] === 1) { masque[q + 1] = 2; pile[sp++] = q + 1; }
+        }
+      }
+      nTotal++;
+      if (aire < P.aireMin) { nPetites++; nPix = debut; continue; }
+      const yp = (ipic / l) | 0;
+      comps.push({
+        aire, flux, pic, ipic, xPic: ipic - yp * l, yPic: yp,
+        x: flux > 0 ? sx / flux : ipic - yp * l, y: flux > 0 ? sy / flux : yp,
+        nsat, debut, fin: nPix
+      });
+      if (comps.length > P.maxComposantes) return { trop: true, comps, pix, nTotal, nPetites };
+    }
+    return { trop: false, comps, pix, nTotal, nPetites };
+  }
+
+  // ---------------------------------------------------------------
+  // Mesures sur une étoile
+  // ---------------------------------------------------------------
+
+  // Centroïde pondéré par une fenêtre gaussienne, dans une fenêtre carrée
+  // (2·hw+1)², recentrée à chaque itération. Le bruit n'est pas écrêté : il
+  // n'introduit pas de biais vers le centre de la fenêtre.
+  function centroide(res, l, h, x, y, hw, sigmaFen, iterations, fondLocal) {
+    let cx = x, cy = y;
+    const i2s2 = 1 / (2 * sigmaFen * sigmaFen);
+    for (let it = 0; it < iterations; it++) {
+      const ix = Math.round(cx), iy = Math.round(cy);
+      const xa = Math.max(0, ix - hw), xb = Math.min(l - 1, ix + hw);
+      const ya = Math.max(0, iy - hw), yb = Math.min(h - 1, iy + hw);
+      let s = 0, sxx = 0, syy = 0;
+      for (let yy = ya; yy <= yb; yy++) {
+        const o = yy * l, dy = yy - cy;
+        for (let xx = xa; xx <= xb; xx++) {
+          const dx = xx - cx;
+          const w = Math.exp(-(dx * dx + dy * dy) * i2s2) * (res[o + xx] - fondLocal);
+          s += w; sxx += w * dx; syy += w * dy;
+        }
+      }
+      if (!(s > 0)) break;
+      const nx = cx + sxx / s, ny = cy + syy / s;
+      // garde-fou : le centroïde ne doit pas s'enfuir de la fenêtre
+      if (Math.abs(nx - x) > hw || Math.abs(ny - y) > hw) break;
+      const d = Math.abs(nx - cx) + Math.abs(ny - cy);
+      cx = nx; cy = ny;
+      if (d < 1e-4) break;
+    }
+    return { x: cx, y: cy };
+  }
+
+  // Fond local : médiane de l'anneau [R+1 ; R+1+max(5, R/2)] dans le résidu.
+  const tampAnneau = { a: new Float64Array(4096) };
+  function fondLocal(res, l, h, cx, cy, R) {
+    const r1 = R + 1, r2 = R + 1 + Math.max(5, R / 2);
+    const ix = Math.round(cx), iy = Math.round(cy), e = Math.ceil(r2);
+    let n = 0;
+    const r1c = r1 * r1, r2c = r2 * r2;
+    for (let y = Math.max(0, iy - e); y <= Math.min(h - 1, iy + e); y++) {
+      const dy = y - cy, o = y * l;
+      for (let x = Math.max(0, ix - e); x <= Math.min(l - 1, ix + e); x++) {
+        const dx = x - cx, d2 = dx * dx + dy * dy;
+        if (d2 >= r1c && d2 <= r2c) {
+          if (n >= tampAnneau.a.length) { const t = new Float64Array(tampAnneau.a.length * 2); t.set(tampAnneau.a); tampAnneau.a = t; }
+          tampAnneau.a[n++] = res[o + x];
+        }
+      }
+    }
+    return n >= 10 ? medianeEnPlace(tampAnneau.a, n) : 0;
+  }
+
+  // HFR = Σ I·r / Σ I sur un disque de rayon R (pixels de bord pondérés par
+  // la fraction couverte). Pour les pixels proches du centre (r < 3 px), r
+  // est la distance moyenne sur 4×4 sous-pixels : mesure sub-pixel.
+  function hfrEtFlux(res, l, h, cx, cy, R, fl) {
+    const ix = Math.round(cx), iy = Math.round(cy), e = Math.ceil(R + 0.5);
+    let sI = 0, sIr = 0, sA = 0;
+    for (let y = Math.max(0, iy - e); y <= Math.min(h - 1, iy + e); y++) {
+      const dy = y - cy, o = y * l;
+      for (let x = Math.max(0, ix - e); x <= Math.min(l - 1, ix + e); x++) {
+        const dx = x - cx;
+        let r = Math.sqrt(dx * dx + dy * dy);
+        const frac = R + 0.5 - r;
+        if (frac <= 0) continue;
+        const f = frac >= 1 ? 1 : frac;
+        if (r < 3) {
+          let s = 0;
+          for (let a = 0; a < 4; a++) {
+            const ux = dx - 0.375 + 0.25 * a;
+            for (let b = 0; b < 4; b++) {
+              const uy = dy - 0.375 + 0.25 * b;
+              s += Math.sqrt(ux * ux + uy * uy);
+            }
+          }
+          r = s / 16;
+        }
+        const I = res[o + x] - fl;
+        sI += f * I; sIr += f * I * r; sA += f;
+      }
+    }
+    return { flux: sI, hfr: sI > 0 ? sIr / sI : NaN, aireOuverture: sA };
+  }
+
+  // Moments d'ordre 2 de la composante -> élongation (rapport des axes).
+  function elongation(res, pix, debut, fin, l, cx, cy, fl) {
+    let s = 0, mxx = 0, myy = 0, mxy = 0;
+    for (let k = debut; k < fin; k++) {
+      const p = pix[k], y = (p / l) | 0, x = p - y * l;
+      const I = res[p] - fl;
+      if (I <= 0) continue;
+      const dx = x - cx, dy = y - cy;
+      s += I; mxx += I * dx * dx; myy += I * dy * dy; mxy += I * dx * dy;
+    }
+    if (!(s > 0)) return { elong: Infinity, sigma: 0 };
+    mxx /= s; myy /= s; mxy /= s;
+    // + 1/12 : variance du pixel lui-même, pour ne pas surestimer l'élongation des petites étoiles
+    mxx += 1 / 12; myy += 1 / 12;
+    const t = (mxx + myy) / 2, d = Math.sqrt(Math.max(0, (mxx - myy) * (mxx - myy) / 4 + mxy * mxy));
+    const l1 = t + d, l2 = Math.max(t - d, 1e-9);
+    return { elong: Math.sqrt(l1 / l2), sigma: Math.sqrt(t) };
+  }
+
+  // Ponctualité : part du flux 3×3 dans le pixel le plus brillant (pixel chaud ≈ 1).
+  function ponctualite(res, l, h, ipic, fl) {
+    const y = (ipic / l) | 0, x = ipic - y * l;
+    let s = 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      const yy = y + dy;
+      if (yy < 0 || yy >= h) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        const xx = x + dx;
+        if (xx < 0 || xx >= l) continue;
+        s += Math.max(0, res[yy * l + xx] - fl);
+      }
+    }
+    const c = res[ipic] - fl;
+    return s > 0 ? c / s : 1;
+  }
+
+  // Chromaticité d'une petite source : min/max des excès de signal des trois
+  // canaux (5×5 autour du pic, fond = médiane d'un anneau de 4 à 6 px ; la
+  // compression JPEG étale la couleur sur 2×2 à 4×4 px).
+  // Un photosite chaud de la matrice de Bayer n'allume qu'un canal : ≈ 0.
+  // Une étoile, même rouge, a du signal dans les trois canaux.
+  const tampCanal = [new Float64Array(200), new Float64Array(200), new Float64Array(200)];
+  function chromaticite(rgba, l, h, ipic) {
+    const y = (ipic / l) | 0, x = ipic - y * l;
+    if (x < 7 || y < 7 || x >= l - 7 || y >= h - 7) return 1;
+    let n = 0;
+    for (let dy = -6; dy <= 6; dy++) {
+      for (let dx = -6; dx <= 6; dx++) {
+        const d2 = dx * dx + dy * dy;
+        if (d2 < 16 || d2 > 36) continue;
+        const k = ((y + dy) * l + x + dx) * 4;
+        tampCanal[0][n] = LUT[rgba[k]]; tampCanal[1][n] = LUT[rgba[k + 1]]; tampCanal[2][n] = LUT[rgba[k + 2]];
+        n++;
+      }
+    }
+    const exces = [0, 0, 0];
+    for (let c = 0; c < 3; c++) {
+      const f = medianeEnPlace(tampCanal[c], n);
+      let s = 0;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) s += LUT[rgba[((y + dy) * l + x + dx) * 4 + c]] - f;
+      exces[c] = Math.max(0, s);
+    }
+    const mx = Math.max(exces[0], exces[1], exces[2]);
+    return mx > 0 ? Math.min(exces[0], exces[1], exces[2]) / mx : 1;
+  }
+
+  // Étoile double : un second maximum local séparé du principal par une
+  // vallée profonde (moins de la moitié de sa hauteur), sur l'image lissée 3×3.
+  function estDouble(res, pix, debut, fin, l, h, sigma) {
+    const aire = fin - debut;
+    if (aire < 9) return false;
+    const lisse = function (p) {
+      const y = (p / l) | 0, x = p - y * l;
+      let s = 0, k = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx;
+          if (xx < 0 || xx >= l) continue;
+          s += res[yy * l + xx]; k++;
+        }
+      }
+      return s / k;
+    };
+    // valeurs lissées de la composante
+    const vals = new Map();
+    for (let k = debut; k < fin; k++) vals.set(pix[k], lisse(pix[k]));
+    const valeur = function (p) { const v = vals.get(p); return v === undefined ? lisse(p) : v; };
+    const maxima = [];
+    for (let k = debut; k < fin; k++) {
+      const p = pix[k], v = vals.get(p);
+      const y = (p / l) | 0, x = p - y * l;
+      let estMax = true;
+      for (let dy = -1; dy <= 1 && estMax; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (!dx && !dy) continue;
+          const xx = x + dx;
+          if (xx < 0 || xx >= l) continue;
+          const q = yy * l + xx, w = valeur(q);
+          // > strict pour les voisins précédents, ≥ pour les suivants : un seul maximum par plateau
+          if (q < p ? w >= v : w > v) { estMax = false; break; }
+        }
+      }
+      if (estMax) maxima.push({ p, v, x, y });
+    }
+    if (maxima.length < 2) return false;
+    maxima.sort(function (a, b) { return b.v - a.v; });
+    const M = maxima[0], sigL = sigma / 3;
+    for (let i = 1; i < maxima.length; i++) {
+      const m = maxima[i];
+      if (m.v < 0.15 * M.v) break;
+      const dx = m.x - M.x, dy = m.y - M.y, d = Math.sqrt(dx * dx + dy * dy);
+      if (d < 2) continue;
+      const pas = Math.ceil(d / 0.5);
+      let vmin = Infinity;
+      for (let s = 1; s < pas; s++) {
+        const t = s / pas;
+        const q = Math.round(M.y + t * dy) * l + Math.round(M.x + t * dx);
+        const w = valeur(q);
+        if (w < vmin) vmin = w;
+      }
+      if (m.v - vmin > 0.5 * m.v && m.v - vmin > 5 * sigL) return true;
+    }
+    return false;
+  }
+
+  // Vignette (fond local soustrait) autour de (cx, cy), demi-côté hs.
+  function vignette(res, l, h, cx, cy, hs, fl) {
+    const ix = Math.round(cx), iy = Math.round(cy), c = 2 * hs + 1;
+    const v = new Float32Array(c * c);
+    for (let j = 0; j < c; j++) {
+      const y = iy - hs + j;
+      if (y < 0 || y >= h) continue;
+      for (let i = 0; i < c; i++) {
+        const x = ix - hs + i;
+        if (x < 0 || x >= l) continue;
+        v[j * c + i] = res[y * l + x] - fl;
+      }
+    }
+    return { v, cote: c, x0: ix - hs, y0: iy - hs };
+  }
+
+  // FWHM d'une étoile. Les grosses étoiles (défocalisées) sont regroupées
+  // par blocs impairs de b×b pixels pour que la vignette ne dépasse pas
+  // ~41×41 ; au-delà de 4 px de FWHM, le modèle n'est plus intégré sur le pixel.
+  function fwhmEtoile(res, l, h, e) {
+    const hs = Math.max(4, Math.ceil(3 * e.hfr));
+    let b = 1;
+    while (2 * Math.ceil(hs / b) + 1 > 41) b += 2;
+    const hb = Math.ceil(hs / b), cb = 2 * hb + 1;
+    const ix = Math.round(e.x), iy = Math.round(e.y);
+    const ox = ix - hb * b - (b - 1) / 2, oy = iy - hb * b - (b - 1) / 2;
+    const v = new Float32Array(cb * cb), ib2 = 1 / (b * b);
+    for (let j = 0; j < cb; j++) {
+      for (let i = 0; i < cb; i++) {
+        let s = 0;
+        for (let yy = oy + j * b; yy < oy + j * b + b; yy++) {
+          if (yy < 0 || yy >= h) continue;
+          for (let xx = ox + i * b; xx < ox + i * b + b; xx++) {
+            if (xx < 0 || xx >= l) continue;
+            s += res[yy * l + xx] - e.fondLocal;
+          }
+        }
+        v[j * cb + i] = s * ib2;
+      }
+    }
+    const fw0 = Math.max(0.9, 1.2 * e.hfr) / b;
+    const init = {
+      x: (e.x - ox - (b - 1) / 2) / b, y: (e.y - oy - (b - 1) / 2) / b,
+      A: Math.max(e.pic, 1e-9), fwhm: fw0, beta: 3, integrer: fw0 < 4
+    };
+    const a = Fit.mesurerFWHM(v, cb, cb, init);
+    if (!a) return null;
+    return { modele: a.modele, fwhm: a.fwhm * b, alpha: a.alpha ? a.alpha * b : undefined, beta: a.beta, sigma: a.sigma ? a.sigma * b : undefined, A: a.A, fond: a.fond };
+  }
+
+  // ---------------------------------------------------------------
+  // Agrégation
+  // ---------------------------------------------------------------
+  function agreger(valeurs) {
+    const v = valeurs.filter(function (x) { return isFinite(x); });
+    const n = v.length;
+    if (!n) return { valeur: NaN, dispersion: NaN, incertitude: NaN, n: 0 };
+    const med = mediane(v);
+    const disp = n > 1 ? ecartRobuste(v, med) : NaN;
+    // incertitude sur la médiane ≈ 1,2533·σ/√n
+    return { valeur: med, dispersion: disp, incertitude: n > 1 ? 1.2533 * disp / Math.sqrt(n) : NaN, n };
+  }
+
+  // Zone d'une position : grille 3×3 ; centre, bords (milieux) ou coins.
+  function zoneDe(x, y, l, h) {
+    const cx = Math.min(2, Math.floor(3 * x / l)), cy = Math.min(2, Math.floor(3 * y / h));
+    const cellule = cy * 3 + cx;
+    let zone;
+    if (cx === 1 && cy === 1) zone = 'centre';
+    else if (cx !== 1 && cy !== 1) zone = 'coins';
+    else zone = 'bords';
+    return { zone, cellule };
+  }
+
+  // ---------------------------------------------------------------
+  // Analyse complète
+  // ---------------------------------------------------------------
+  function diag(code, niveau, message, action) { return { code, niveau, message, action }; }
+
+  function echec(code, message, action, extra) {
+    return Object.assign({ ok: false, diagnostics: [diag(code, 'erreur', message, action)] }, extra || {});
+  }
+
+  function analyser(entree, reglages) {
+    const t0 = maintenant();
+    const P = Object.assign({}, DEFAUTS, reglages || {});
+    const duree = {};
+    const l = entree && entree.largeur | 0, h = entree && entree.hauteur | 0;
+    if (!(l >= 64 && h >= 64)) {
+      return echec('image-invalide', 'Image illisible ou trop petite.', 'Vérifiez que le fichier est bien un JPEG de l’appareil.');
+    }
+    let lum = entree.lum, maxc = entree.maxc || null;
+    if (!lum) {
+      if (!entree.rgba || entree.rgba.length < l * h * 4) {
+        return echec('image-invalide', 'Données d’image incomplètes.', 'Le fichier est peut-être tronqué : refaites la pose ou recopiez le fichier.');
+      }
+      const c = luminanceDepuisRGBA(entree.rgba, l, h);
+      lum = c.lum; maxc = c.maxc;
+    }
+    let t = maintenant(); duree.luminance = t - t0;
+
+    // 1. Fond de ciel
+    const fond = fondDeCiel(lum, l, h, P.tuile);
+    const fondMedian = mediane(fond.med), sigmaMedian = mediane(fond.sig);
+    const infoFond = { median: fondMedian, sigma: sigmaMedian, niveau8bits: Math.round(lineaireVersSRGB(Math.max(0, fondMedian)) * 255) };
+    duree.fond = maintenant() - t; t = maintenant();
+
+    const diagnostics = [];
+    if (infoFond.niveau8bits >= 200) {
+      return echec('ciel-clair', 'Ciel trop clair (fond à ' + infoFond.niveau8bits + '/255) : les étoiles sont noyées.',
+        'Raccourcissez la pose ou baissez l’ISO ; évitez le crépuscule, la Lune et les éclairages.', { fond: infoFond, largeur: l, hauteur: h });
+    }
+    if (infoFond.niveau8bits >= 140) {
+      diagnostics.push(diag('ciel-clair', 'alerte', 'Ciel clair (fond à ' + infoFond.niveau8bits + '/255) : mesures moins précises.',
+        'Raccourcissez la pose ou baissez l’ISO.'));
+    }
+
+    // 2. Détection
+    const rm = residuEtMasque(lum, l, h, fond, P.seuilSigma);
+    const res = rm.res;
+    const cc = composantes(res, rm.masque, maxc, l, h, P);
+    duree.detection = maintenant() - t; t = maintenant();
+    if (cc.trop) {
+      return echec('trop-de-sources', 'Plus de ' + P.maxComposantes + ' détections : image trop bruitée ou seuil trop bas.',
+        'Augmentez le seuil de détection, baissez l’ISO, ou vérifiez que l’image n’est pas floue de bougé.', { fond: infoFond, largeur: l, hauteur: h });
+    }
+    const comps = cc.comps;
+    if (!comps.length) {
+      return echec('aucune-etoile', 'Aucune étoile détectée.',
+        'Allongez la pose, augmentez l’ISO, baissez le seuil de détection ou visez une région plus riche en étoiles. Vérifiez aussi le bouchon d’objectif et la buée.',
+        { fond: infoFond, largeur: l, hauteur: h, comptes: { composantes: cc.nTotal } });
+    }
+
+    // Saturation de chaque composante (pic au niveau maximal ou plateau)
+    for (const c of comps) {
+      let sat = c.nsat > 0;
+      if (!sat && maxc) {
+        const pm = maxc[c.ipic];
+        let mx = pm;
+        for (let k = c.debut; k < c.fin; k++) if (maxc[cc.pix[k]] > mx) mx = maxc[cc.pix[k]];
+        if (mx >= P.plateauNiveau) {
+          let np = 0;
+          for (let k = c.debut; k < c.fin; k++) if (maxc[cc.pix[k]] >= mx - 1) np++;
+          if (np > P.plateauPixels) sat = true;
+        }
+      } else if (!sat && !maxc) {
+        sat = lum[c.ipic] >= 0.95;
+      }
+      c.saturee = sat;
+    }
+
+    // 3. Rayon de mesure (adaptatif) : estimé sur les 50 composantes les plus brillantes non saturées.
+    const R0 = P.rayonHFR;
+    let R = R0;
+    const brillantes = comps.filter(function (c) {
+      return !c.saturee && c.x > 2 * R0 && c.y > 2 * R0 && c.x < l - 2 * R0 && c.y < h - 2 * R0;
+    }).sort(function (a, b) { return b.flux - a.flux; }).slice(0, 50);
+    if (P.rayonAdaptatif && brillantes.length) {
+      for (let it = 0; it < 4; it++) {
+        const e = R / R0;
+        const hw = Math.round(P.demiFenetre * e);
+        const hs = [];
+        for (const c of brillantes) {
+          if (c.x < R + 2 || c.y < R + 2 || c.x > l - R - 3 || c.y > h - R - 3) continue;
+          const sw = Math.max(1.5, 0.5 * Math.sqrt(c.aire / Math.PI));
+          const ct = centroide(res, l, h, c.x, c.y, hw, Math.max(sw, R / 3), P.iterCentroide, 0);
+          const m = hfrEtFlux(res, l, h, ct.x, ct.y, R, fondLocal(res, l, h, ct.x, ct.y, R));
+          if (isFinite(m.hfr) && m.hfr > 0) hs.push(m.hfr);
+        }
+        if (!hs.length) break;
+        const hm = mediane(hs);
+        const Rn = Math.max(R0, Math.round(2 * P.facteurRayon * hm) / 2);
+        if (Math.abs(Rn - R) < 0.5) break;
+        R = Math.min(Rn, Math.floor(Math.min(l, h) / 6));
+      }
+    }
+    const echelle = R / R0;
+    const bord = Math.max(P.bordMin * echelle, R + 2 + Math.max(5, R / 2));
+    const voisin = P.voisinMin * echelle;
+    const hw = Math.round(P.demiFenetre * echelle);
+    const aireMax = P.aireMax * echelle * echelle;
+    duree.rayon = maintenant() - t; t = maintenant();
+
+    // Pixels chauds : sources trop ponctuelles ou d'un seul canal de couleur.
+    // Repérés avant le test de voisinage pour ne pas faire rejeter les étoiles voisines.
+    const rgba = entree.rgba || null;
+    for (const c of comps) {
+      c.chaud = null;
+      if (c.saturee || c.aire > 40) continue;
+      if (ponctualite(res, l, h, c.ipic, 0) > P.ponctualiteMax) c.chaud = 'ponctuelle';
+      else if (rgba && chromaticite(rgba, l, h, c.ipic) < P.chromaMin) c.chaud = 'couleur';
+    }
+
+    // Index spatial des composantes pour le test de voisinage
+    const taille = Math.max(voisin, 1);
+    const ncx = Math.ceil(l / taille), ncy = Math.ceil(h / taille);
+    const grille = new Map();
+    comps.forEach(function (c, i) {
+      if (c.chaud) return;
+      const k = Math.floor(c.y / taille) * ncx + Math.floor(c.x / taille);
+      let a = grille.get(k);
+      if (!a) { a = []; grille.set(k, a); }
+      a.push(i);
+    });
+    const aUnVoisin = function (i) {
+      const c = comps[i];
+      const gx = Math.floor(c.x / taille), gy = Math.floor(c.y / taille);
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = gx + dx, yy = gy + dy;
+          if (xx < 0 || yy < 0 || xx >= ncx || yy >= ncy) continue;
+          const a = grille.get(yy * ncx + xx);
+          if (!a) continue;
+          for (const j of a) {
+            if (j === i) continue;
+            const d = comps[j];
+            const ddx = d.x - c.x, ddy = d.y - c.y;
+            if (ddx * ddx + ddy * ddy < voisin * voisin) return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    // 4. Rejets et mesures
+    const rejets = { taille: 0, saturee: 0, bord: 0, voisin: 0, ponctuelle: 0, couleur: 0, allongee: 0, double: 0, faible: 0 };
+    const acceptees = [], rejetees = [];
+    const elongBrillantes = [];
+    let nSatBrillantes = 0, nBrillantesTest = 0;
+    const ordreFlux = comps.map(function (c, i) { return i; }).sort(function (a, b) { return comps[b].flux - comps[a].flux; });
+    const rangFlux = new Int32Array(comps.length);
+    ordreFlux.forEach(function (i, r) { rangFlux[i] = r; });
+
+    for (let i = 0; i < comps.length; i++) {
+      const c = comps[i];
+      const rejeter = function (raison) {
+        rejets[raison]++;
+        if (rejetees.length < 3000) rejetees.push({ x: c.x, y: c.y, raison });
+      };
+      if (rangFlux[i] < 50) { nBrillantesTest++; if (c.saturee) nSatBrillantes++; }
+      if (c.aire > aireMax) { rejeter('taille'); continue; }
+      if (c.saturee) { rejeter('saturee'); continue; }
+      if (c.chaud) { rejeter(c.chaud); continue; }
+      if (c.x < bord || c.y < bord || c.x > l - 1 - bord || c.y > h - 1 - bord) { rejeter('bord'); continue; }
+      if (aUnVoisin(i)) { rejeter('voisin'); continue; }
+      const sig = grilleEn(fond.sig, fond, c.x, c.y);
+      const sw = Math.max(1.5, 0.5 * Math.sqrt(c.aire / Math.PI), R / 3);
+      let ct = centroide(res, l, h, c.x, c.y, hw, sw, P.iterCentroide, 0);
+      const fl = fondLocal(res, l, h, ct.x, ct.y, R);
+      ct = centroide(res, l, h, ct.x, ct.y, hw, sw, P.iterCentroide, fl);
+      const m = hfrEtFlux(res, l, h, ct.x, ct.y, R, fl);
+      if (!(m.flux > 0) || !isFinite(m.hfr)) { rejeter('faible'); continue; }
+      const pq = ponctualite(res, l, h, c.ipic, fl);
+      if (pq > P.ponctualiteMax) { rejeter('ponctuelle'); continue; }
+      const el = elongation(res, cc.pix, c.debut, c.fin, l, ct.x, ct.y, fl);
+      if (rangFlux[i] < 50) elongBrillantes.push(el.elong);
+      if (el.elong > P.elongationMax) { rejeter('allongee'); continue; }
+      if (estDouble(res, cc.pix, c.debut, c.fin, l, h, sig)) { rejeter('double'); continue; }
+      const snr = m.flux / (sig * Math.sqrt(m.aireOuverture));
+      const z = zoneDe(ct.x, ct.y, l, h);
+      acceptees.push({
+        x: ct.x, y: ct.y, hfr: m.hfr, flux: m.flux, snr, fondLocal: fl, elongation: el.elong,
+        pic: c.pic - fl, aire: c.aire, ipic: c.ipic, zone: z.zone, cellule: z.cellule, retenue: false, fwhm: NaN
+      });
+    }
+    duree.mesures = maintenant() - t; t = maintenant();
+
+    acceptees.sort(function (a, b) { return b.snr - a.snr; });
+    const N = Math.max(1, P.nMeilleures | 0);
+    // Sources bien plus piquées que la population (pixels chauds étalés par le
+    // dématriçage ou la compression) : l'optique ne peut pas faire plus net.
+    if (acceptees.length >= 5) {
+      const ref = mediane(acceptees.slice(0, 2 * N).map(function (e) { return e.hfr; }));
+      for (let i = acceptees.length - 1; i >= 0; i--) {
+        if (acceptees[i].hfr < P.piqueRelatifMin * ref) {
+          const e = acceptees[i];
+          rejets.ponctuelle++;
+          if (rejetees.length < 3000) rejetees.push({ x: e.x, y: e.y, raison: 'ponctuelle' });
+          acceptees.splice(i, 1);
+        }
+      }
+    }
+    const meilleures = acceptees.slice(0, N);
+    meilleures.forEach(function (e) { e.retenue = true; });
+
+    // 5. FWHM (Moffat, repli gaussien) sur les meilleures étoiles
+    let nMoffat = 0, nGauss = 0;
+    const betas = [];
+    let apercu = null;
+    if (P.mesurerFWHM) {
+      for (const e of meilleures.slice(0, Math.max(0, P.nFWHM | 0))) {
+        const a = fwhmEtoile(res, l, h, e);
+        if (a) {
+          e.fwhm = a.fwhm; e.modele = a.modele;
+          if (a.modele === 'moffat') { nMoffat++; betas.push(a.beta); } else nGauss++;
+          e.ajustement = a;
+        }
+      }
+    }
+    duree.fwhm = maintenant() - t; t = maintenant();
+
+    const hfr = agreger(meilleures.map(function (e) { return e.hfr; }));
+    const fwhm = agreger(meilleures.map(function (e) { return e.fwhm; }));
+    fwhm.moffat = nMoffat; fwhm.gauss = nGauss;
+    fwhm.beta = betas.length ? mediane(betas) : NaN;
+
+    // 6. Zones (centre, bords, coins) et cellules 3×3
+    const zones = {};
+    for (const nom of ['centre', 'bords', 'coins']) {
+      const sel = acceptees.filter(function (e) { return e.zone === nom; }).slice(0, N);
+      zones[nom] = agreger(sel.map(function (e) { return e.hfr; }));
+    }
+    zones.cellules = [];
+    for (let k = 0; k < 9; k++) {
+      const sel = acceptees.filter(function (e) { return e.cellule === k; }).slice(0, N);
+      zones.cellules.push(agreger(sel.map(function (e) { return e.hfr; })));
+    }
+
+    // 7. Aperçu : étoile retenue la plus brillante
+    if (meilleures.length) {
+      const e = meilleures[0];
+      const hs = Math.ceil(1.5 * R) + 2;
+      const vg = vignette(res, l, h, e.x, e.y, hs, e.fondLocal);
+      apercu = { x: e.x, y: e.y, xVignette: e.x - vg.x0, yVignette: e.y - vg.y0, cote: vg.cote, vignette: vg.v, hfr: e.hfr, fwhm: e.fwhm, ajustement: e.ajustement || null, rayon: R };
+    }
+
+    // 8. Diagnostics
+    const nAcc = acceptees.length;
+    if (nAcc === 0) {
+      let message = 'Aucune étoile mesurable.', action = 'Allongez la pose ou baissez le seuil de détection.', code = 'aucune-etoile';
+      if (rejets.saturee > 0 && rejets.saturee >= 0.5 * comps.length) {
+        code = 'toutes-saturees'; message = 'Toutes les étoiles détectées sont saturées.';
+        action = 'Raccourcissez la pose ou baissez l’ISO, ou visez une étoile moins brillante.';
+      } else if (rejets.allongee > 0 && rejets.allongee >= 0.5 * (comps.length - rejets.saturee - rejets.bord)) {
+        code = 'filees'; message = 'Les étoiles sont filées ou déformées.';
+        action = 'Raccourcissez la pose, vérifiez la stabilité du trépied, utilisez le retardateur 2 s ou la télécommande.';
+      } else if (rejets.bord + rejets.voisin + rejets.taille >= 0.5 * comps.length) {
+        message = 'Aucune étoile isolée exploitable (bord, voisinage ou taille).';
+        action = 'Visez une région moins dense ou recentrez l’étoile de test.';
+      }
+      diagnostics.unshift(diag(code, 'erreur', message, action));
+    } else {
+      if (nAcc < 5) {
+        diagnostics.push(diag('peu-etoiles', 'alerte', 'Seulement ' + nAcc + ' étoile' + (nAcc > 1 ? 's' : '') + ' mesurable' + (nAcc > 1 ? 's' : '') + ' : mesure peu fiable.',
+          'Allongez la pose (jusqu’à 4 s), baissez le seuil ou visez une région plus riche.'));
+      }
+      if (nBrillantesTest >= 5 && nSatBrillantes >= 0.5 * nBrillantesTest) {
+        diagnostics.push(diag('saturees', 'alerte', nSatBrillantes + ' des ' + nBrillantesTest + ' étoiles les plus brillantes sont saturées.',
+          'Raccourcissez la pose ou baissez l’ISO.'));
+      }
+      if (elongBrillantes.length >= 5 && mediane(elongBrillantes) > 1.35) {
+        diagnostics.push(diag('filees', 'alerte', 'Étoiles allongées (élongation médiane ' + Fit.formaterNombre(mediane(elongBrillantes), 2) + ').',
+          'Pose trop longue pour cette focale, trépied instable ou vent : raccourcissez la pose et utilisez le retardateur.'));
+      }
+      const snrMed = mediane(meilleures.map(function (e) { return e.snr; }));
+      if (snrMed < 20) {
+        diagnostics.push(diag('signal-faible', 'alerte', 'Signal faible (rapport signal sur bruit médian ' + Math.round(snrMed) + ').',
+          'Pose trop courte : allongez-la (jusqu’à 4 s) ou augmentez l’ISO.'));
+      }
+    }
+    duree.total = maintenant() - t0;
+
+    return {
+      ok: nAcc > 0,
+      largeur: l, hauteur: h,
+      fond: infoFond,
+      rayon: R, echelle,
+      reglages: P,
+      comptes: { composantes: cc.nTotal, petites: cc.nPetites, candidates: comps.length, acceptees: nAcc, retenues: meilleures.length, rejets },
+      hfr, fwhm, zones,
+      etoiles: acceptees.map(function (e) {
+        return { x: e.x, y: e.y, hfr: e.hfr, fwhm: e.fwhm, snr: e.snr, flux: e.flux, elongation: e.elongation, zone: e.zone, retenue: e.retenue };
+      }),
+      rejetees,
+      apercu,
+      diagnostics,
+      duree
+    };
+  }
+
+  return {
+    DEFAUTS, LUT, lineaireVersSRGB, luminanceDepuisRGBA,
+    mediane, ecartRobuste, fondDeCiel, grilleEn, analyser, zoneDe, agreger,
+    // exposées pour les tests unitaires
+    _interne: { centroide, hfrEtFlux, fondLocal, elongation, estDouble, ponctualite, composantes, residuEtMasque }
+  };
+})();
+</script>
+</body>
+</html>
