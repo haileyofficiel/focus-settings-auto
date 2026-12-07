@@ -1,0 +1,14 @@
+{
+  "name": "Assistant de mise au point sur étoile",
+  "short_name": "Mise au point",
+  "description": "Mesure la netteté des étoiles (HFR, FWHM) et indique le réglage optimal de la bague.",
+  "lang": "fr",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "icons": [
+    { "src": "icone.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

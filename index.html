@@ -3,17 +3,259 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
 <title>Assistant de mise au point sur étoile</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icone.svg" type="image/svg+xml">
 <style>
-  html, body { background: #000; color: #c00; font-family: system-ui, sans-serif; margin: 0; }
-  main { padding: 24px; font-size: 20px; }
+  /* Thème nuit : fond noir, texte rouge, aucun blanc ni bleu. La luminosité
+     globale est réglée par --lum (curseur), appliquée en filtre sur la page. */
+  :root {
+    --lum: 0.8;
+    --r1: #e00000;   /* texte principal */
+    --r2: #a00000;   /* traits, bordures */
+    --r3: #5c0000;   /* fonds actifs */
+    --r4: #2c0000;   /* sélection */
+    --r5: #120000;   /* fonds de boutons */
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; scrollbar-color: var(--r3) #000; }
+  html, body { background: #000; color: var(--r1); margin: 0; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-size: 18px; line-height: 1.35;
+    filter: brightness(var(--lum)); min-height: 100vh;
+    -webkit-tap-highlight-color: transparent;
+  }
+  ::selection { background: var(--r3); color: #000; }
+  :focus { outline: none; }
+  :focus-visible { outline: 3px solid var(--r1); outline-offset: 2px; }
+  h1, h2, h3 { margin: 0; font-weight: 600; }
+  h2 { font-size: 18px; text-transform: uppercase; letter-spacing: .08em; color: var(--r2); margin-bottom: 8px; }
+  a { color: var(--r1); }
+
+  button {
+    font: inherit; font-size: 19px; color: var(--r1); background: var(--r5);
+    min-height: 56px; min-width: 56px; padding: 0 18px;
+    border: 2px solid var(--r2); border-radius: 10px; cursor: pointer;
+    touch-action: manipulation; user-select: none;
+  }
+  button:hover { background: var(--r4); }
+  button:active { background: var(--r3); color: #000; }
+  button[aria-pressed="true"] { background: var(--r3); color: #000; border-color: var(--r1); font-weight: 600; }
+  button:disabled { opacity: .4; cursor: default; }
+  button.principal { border-color: var(--r1); font-weight: 600; }
+  input, textarea {
+    font: inherit; color: var(--r1); background: #000; caret-color: var(--r1);
+    border: 2px solid var(--r2); border-radius: 8px; padding: 6px 10px;
+  }
+  input[type=text], textarea { min-height: 56px; width: 100%; }
+  textarea { resize: none; }  /* la poignée de redimensionnement est grise : interdite en vision nocturne */
+  input[type=number] {
+    font-size: 26px; min-height: 56px; width: 6.5ch; text-align: center; font-variant-numeric: tabular-nums;
+    -moz-appearance: textfield; appearance: textfield;
+  }
+  input[type=number]::-webkit-inner-spin-button, input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+  input::placeholder, textarea::placeholder { color: var(--r3); }
+  /* curseur de luminosité dessiné en rouge (la piste native est claire) */
+  input[type=range] { -webkit-appearance: none; appearance: none; background: transparent; width: 170px; height: 56px; border: 0; padding: 0; }
+  input[type=range]::-webkit-slider-runnable-track { height: 8px; background: var(--r3); border-radius: 4px; }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 30px; height: 30px; margin-top: -11px; border-radius: 50%; background: var(--r1); border: 0; }
+  input[type=range]::-moz-range-track { height: 8px; background: var(--r3); border-radius: 4px; }
+  input[type=range]::-moz-range-thumb { width: 30px; height: 30px; border-radius: 50%; background: var(--r1); border: 0; }
+
+  .app { display: grid; gap: 10px; padding: 10px; min-height: 100vh; grid-template-rows: auto auto 1fr; }
+  header.barre { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  header .titre { font-size: 20px; font-weight: 600; margin-right: auto; display: flex; align-items: center; gap: 10px; min-width: 0; }
+  header .titre span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lum { display: flex; align-items: center; gap: 6px; color: var(--r2); }
+
+  .consigne { border: 2px solid var(--r2); border-radius: 12px; padding: 10px 18px; min-height: 92px; display: flex; flex-direction: column; justify-content: center; }
+  .consigne.trouve, .consigne.valide { border-color: var(--r1); border-width: 3px; }
+  #consigne-texte { font-size: clamp(26px, 3.1vw, 44px); font-weight: 700; line-height: 1.15; }
+  #consigne-detail { font-size: 20px; opacity: .85; margin-top: 4px; }
+
+  .grille { display: grid; gap: 10px; grid-template-columns: minmax(330px, 1fr) minmax(400px, 1.7fr); align-items: start; }
+  .zone { border: 1px solid var(--r3); border-radius: 12px; padding: 12px; min-width: 0; }
+  .z3 { grid-column: 1 / -1; }
+  @media (max-width: 960px) { .grille { grid-template-columns: 1fr; } }
+
+  .pose-entete { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .pose-corps { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; margin-top: 6px; }
+  #zoom { width: 190px; height: 190px; border: 1px solid var(--r3); border-radius: 8px; background: #000; image-rendering: pixelated; cursor: pointer; flex: none; }
+  .hfr-bloc { flex: 1; min-width: 150px; }
+  .hfr-grand { font-size: 76px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .hfr-grand .unite { font-size: 20px; font-weight: 400; color: var(--r2); }
+  .tendance { font-size: 24px; font-weight: 700; line-height: 1.2; }
+  .infos { margin-top: 8px; font-size: 17px; font-variant-numeric: tabular-nums; }
+  .infos div { margin: 2px 0; }
+  .diagnostics { margin-top: 10px; display: grid; gap: 6px; }
+  .diag { border-left: 4px solid var(--r2); padding: 4px 10px; }
+  .diag.erreur { border-left-color: var(--r1); font-weight: 600; }
+  .diag .action { font-weight: 400; opacity: .85; }
+  .boutons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  #note-pose { margin-top: 8px; }
+
+  #courbe { width: 100%; height: 360px; display: block; }
+  .legende { margin-top: 6px; font-size: 17px; color: var(--r2); font-variant-numeric: tabular-nums; }
+
+  .saisie { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  .saisie label { font-size: 20px; }
+  .etat-ingest { margin-left: auto; font-size: 17px; color: var(--r2); }
+  .tableau-cadre { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 4px 8px; text-align: right; border-bottom: 1px solid var(--r4); white-space: nowrap; }
+  th { color: var(--r2); font-weight: 600; font-size: 16px; position: sticky; top: 0; background: #000; }
+  td.g, th.g { text-align: left; }
+  tbody tr { cursor: pointer; height: 64px; }
+  tbody tr.choisie { background: var(--r4); }
+  tbody tr.exclue td:not(.actions) { opacity: .45; text-decoration: line-through; }
+  td input[type=number] { font-size: 20px; width: 5.5ch; min-height: 48px; }
+  td.actions button { min-height: 56px; padding: 0 12px; font-size: 16px; }
+  .vide { color: var(--r2); padding: 18px 4px; font-size: 19px; }
+
+  dialog { background: #000; color: var(--r1); border: 2px solid var(--r2); border-radius: 14px; padding: 18px; max-width: min(960px, 96vw); width: 96vw; max-height: 94vh;
+    filter: brightness(var(--lum)); }  /* la couche supérieure (top layer) échappe au filtre du body */
+  dialog.etroit { max-width: 640px; }
+  dialog::backdrop { background: rgba(0, 0, 0, .85); }
+  dialog h3 { font-size: 24px; margin-bottom: 12px; }
+  .ligne { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 12px 0; }
+  .ligne > .etiquette { min-width: 240px; }
+  .aide { color: var(--r2); font-size: 16px; }
+  .pied { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+  #image-canvas, #profil-canvas { width: 100%; display: block; background: #000; border: 1px solid var(--r3); border-radius: 8px; }
+  #profil-canvas { height: 380px; }
+  .liste-sessions { display: grid; gap: 8px; max-height: 45vh; overflow: auto; }
+  .liste-sessions .item { display: flex; gap: 8px; align-items: center; border: 1px solid var(--r3); border-radius: 10px; padding: 6px 10px; }
+  .liste-sessions .item.courante { border-color: var(--r1); }
+  .liste-sessions .item .nom { margin-right: auto; }
+  .depot { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; font-size: 36px; font-weight: 700; background: rgba(0,0,0,.85); border: 6px dashed var(--r1); z-index: 10; }
+  .depot.actif { display: flex; }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
-<main>
-  <h1>Assistant de mise au point sur étoile</h1>
-  <p>Étape 1 : noyau de mesure. L'interface arrive à l'étape suivante.</p>
-</main>
+<div class="app">
+  <header class="barre">
+    <div class="titre"><svg width="30" height="30" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.2 7.3H22l-6.2 4.5 2.4 7.4L12 16.6 5.8 21.2l2.4-7.4L2 9.3h7.8z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg><span id="nom-session">Session</span></div>
+    <button id="btn-importer" class="principal" title="Sélectionner des JPEG (carte SD, téléphone…) ; on peut aussi les glisser sur la page">Importer des photos</button>
+    <button id="btn-dossier" title="Analyser automatiquement chaque nouvelle photo déposée par EOS Utility">Surveiller un dossier</button>
+    <button id="btn-sessions">Sessions</button>
+    <button id="btn-reglages">Réglages</button>
+    <label class="lum" title="Luminosité de l'écran">Lum. <input type="range" id="lum" min="10" max="100" step="1" aria-label="Luminosité"></label>
+  </header>
+
+  <section id="consigne" class="consigne" aria-live="polite">
+    <div id="consigne-texte">Prenez une première pose de test.</div>
+    <div id="consigne-detail"></div>
+  </section>
+
+  <main class="grille">
+    <section class="zone z1" aria-labelledby="t-pose">
+      <div class="pose-entete"><h2 id="t-pose">Dernière pose</h2><span id="pose-fichier" class="aide"></span></div>
+      <div class="pose-corps">
+        <canvas id="zoom" width="190" height="190" title="Profil radial de l'étoile"></canvas>
+        <div class="hfr-bloc">
+          <div class="hfr-grand"><span id="hfr-valeur">—</span><span class="unite" id="hfr-unite">px HFR</span></div>
+          <div id="tendance" class="tendance"></div>
+          <div id="infos" class="infos"></div>
+        </div>
+      </div>
+      <div id="diagnostics" class="diagnostics"></div>
+      <div class="boutons">
+        <button id="btn-image" disabled>Voir l'image</button>
+        <button id="btn-profil" disabled>Profil de l'étoile</button>
+      </div>
+      <input type="text" id="note-pose" placeholder="Note sur cette pose…" aria-label="Note sur la pose" hidden>
+    </section>
+
+    <section class="zone z2" aria-labelledby="t-courbe">
+      <h2 id="t-courbe">Courbe en V</h2>
+      <canvas id="courbe" aria-label="HFR en fonction de la position de bague"></canvas>
+      <div id="legende" class="legende"></div>
+    </section>
+
+    <section class="zone z3" aria-labelledby="t-session">
+      <div class="saisie">
+        <label for="position">Position de la prochaine pose</label>
+        <button id="pos-moins" aria-label="Diminuer la position">−</button>
+        <input type="number" id="position" step="0.1" inputmode="decimal">
+        <button id="pos-plus" aria-label="Augmenter la position">+</button>
+        <span class="aide">repères</span>
+        <span id="etat-ingest" class="etat-ingest" aria-live="polite"></span>
+      </div>
+      <h2 id="t-session">Poses de la session</h2>
+      <div class="tableau-cadre">
+        <table>
+          <thead><tr>
+            <th>N°</th><th>Position</th><th id="th-hfr">HFR</th><th>Centre</th><th>Bords</th><th>Coins</th><th>FWHM</th><th>Étoiles</th><th class="g">Statut</th><th class="g">Fichier</th><th></th>
+          </tr></thead>
+          <tbody id="corps-tableau"></tbody>
+        </table>
+      </div>
+      <div id="tableau-vide" class="vide">Aucune pose pour l'instant. Prenez une pose de test : elle sera analysée dès son arrivée (dossier surveillé) ou après import.</div>
+    </section>
+  </main>
+</div>
+
+<div id="depot" class="depot">Déposez les photos JPEG ici</div>
+<input type="file" id="fichiers" multiple accept=".jpg,.jpeg,image/jpeg" hidden>
+<input type="file" id="fichier-json" accept=".json,application/json" hidden>
+
+<dialog id="dlg-reglages" aria-labelledby="t-reglages">
+  <h3 id="t-reglages">Réglages</h3>
+  <div class="ligne"><span class="etiquette">Pas entre deux poses</span>
+    <button data-pas="-">−</button><input type="number" id="r-pas" step="0.1" min="0.1"><button data-pas="+">+</button><span class="aide">repères (mm de ruban)</span></div>
+  <div class="ligne"><span class="etiquette">Positions croissantes : bague tournée</span>
+    <button id="r-sens-inf" data-sens="1">vers l'infini</button><button id="r-sens-pro" data-sens="-1">vers le proche</button></div>
+  <div class="ligne"><span class="etiquette">Zone de référence de la courbe</span>
+    <button data-zone="global">Image entière</button><button data-zone="centre">Centre</button><button data-zone="bords">Bords</button><button data-zone="coins">Coins</button></div>
+  <div class="ligne"><span class="etiquette">Étoiles retenues (N meilleures)</span>
+    <input type="number" id="r-n" step="1" min="3" max="500"></div>
+  <div class="ligne"><span class="etiquette">Seuil de détection</span>
+    <input type="number" id="r-seuil" step="0.5" min="2" max="20"><span class="aide">× σ du fond (défaut 5 ; plus bas = plus d'étoiles)</span></div>
+  <div class="ligne"><span class="etiquette">Rayon de mesure adaptatif</span>
+    <button data-adapt="1">Oui</button><button data-adapt="0">Non (10 px)</button></div>
+  <div class="ligne"><span class="etiquette">Étoiles retenues sur l'image</span>
+    <button data-etoiles="1">Afficher</button><button data-etoiles="0">Masquer</button></div>
+  <p class="aide" id="r-info"></p>
+  <div class="pied">
+    <button id="r-reanalyser">Réanalyser la session</button>
+    <button id="r-fermer" class="principal">Fermer</button>
+  </div>
+</dialog>
+
+<dialog id="dlg-sessions" aria-labelledby="t-sessions">
+  <h3 id="t-sessions">Sessions</h3>
+  <div class="ligne"><span class="etiquette">Nom de la session</span><input type="text" id="s-nom" style="flex:1;min-width:240px"></div>
+  <div class="ligne"><span class="etiquette">Focale utilisée</span><input type="number" id="s-focale" step="1" min="1"><span class="aide">mm (renseignée depuis l'EXIF si vide)</span></div>
+  <div class="ligne"><span class="etiquette">Notes</span><textarea id="s-notes" rows="2" style="flex:1;min-width:240px"></textarea></div>
+  <div class="boutons">
+    <button id="s-csv">Exporter CSV</button><button id="s-json">Exporter JSON</button><button id="s-importer">Importer JSON</button><button id="s-nouvelle" class="principal">Nouvelle session</button>
+  </div>
+  <h3 style="margin-top:18px;font-size:20px">Sessions enregistrées</h3>
+  <div id="s-liste" class="liste-sessions"></div>
+  <div class="pied"><button id="s-fermer" class="principal">Fermer</button></div>
+</dialog>
+
+<dialog id="dlg-image" aria-labelledby="t-image">
+  <div class="pose-entete"><h3 id="t-image">Image</h3><span class="aide" id="image-legende"></span></div>
+  <canvas id="image-canvas"></canvas>
+  <div class="pied"><button id="image-etoiles">Étoiles</button><button id="image-fermer" class="principal">Fermer</button></div>
+</dialog>
+
+<dialog id="dlg-profil" aria-labelledby="t-profil">
+  <div class="pose-entete"><h3 id="t-profil">Profil radial</h3><span class="aide" id="profil-legende"></span></div>
+  <canvas id="profil-canvas"></canvas>
+  <div class="pied"><button id="profil-fermer" class="principal">Fermer</button></div>
+</dialog>
+
+<dialog id="dlg-message" class="etroit" aria-labelledby="t-message">
+  <h3 id="t-message"></h3>
+  <p id="m-texte"></p>
+  <div class="pied"><button id="m-non">Annuler</button><button id="m-oui" class="principal">OK</button></div>
+</dialog>
 
 <!--
   ======================================================================
@@ -531,6 +773,7 @@ var Analyse = (function () {
     piqueRelatifMin: 0.5,    // HFR < 0,5 × HFR médian des étoiles brillantes : trop piqué pour être une étoile
     chromaMin: 0.2,          // petite source dont un canal porte presque tout le signal : pixel chaud (photosite unique)
     mesurerFWHM: true,
+    etoilesMin: 3,           // en dessous, la pose est en erreur (pas de mesure)
     nFWHM: 15,               // FWHM ajustée sur les nFWHM étoiles retenues les plus brillantes
     maxComposantes: 100000,  // au-delà : image trop bruitée ou seuil trop bas
     profilAvecApercu: true
@@ -1321,10 +1564,13 @@ var Analyse = (function () {
     }
 
     // 8. Diagnostics
+    // Moins de etoilesMin étoiles : une ou deux « étoiles » isolées sont le plus
+    // souvent des résidus (pixel chaud, fragment de filé) ; la pose n'est pas mesurée.
     const nAcc = acceptees.length;
-    if (nAcc === 0) {
-      let message = 'Aucune étoile mesurable.', action = 'Allongez la pose ou baissez le seuil de détection.', code = 'aucune-etoile';
-      if (rejets.saturee > 0 && rejets.saturee >= 0.5 * comps.length) {
+    if (nAcc < P.etoilesMin) {
+      let message = nAcc ? 'Seulement ' + nAcc + ' étoile' + (nAcc > 1 ? 's' : '') + ' mesurable' + (nAcc > 1 ? 's' : '') + ' : pose non mesurée.' : 'Aucune étoile mesurable.';
+      let action = 'Allongez la pose ou baissez le seuil de détection.', code = 'aucune-etoile';
+      if ((rejets.saturee > 0 && rejets.saturee >= 0.5 * comps.length) || (nBrillantesTest >= 5 && nSatBrillantes >= 0.8 * nBrillantesTest)) {
         code = 'toutes-saturees'; message = 'Toutes les étoiles détectées sont saturées.';
         action = 'Raccourcissez la pose ou baissez l’ISO, ou visez une étoile moins brillante.';
       } else if (rejets.allongee > 0 && rejets.allongee >= 0.5 * (comps.length - rejets.saturee - rejets.bord)) {
@@ -1357,7 +1603,7 @@ var Analyse = (function () {
     duree.total = maintenant() - t0;
 
     return {
-      ok: nAcc > 0,
+      ok: nAcc >= P.etoilesMin,
       largeur: l, hauteur: h,
       fond: infoFond,
       rayon: R, echelle,
@@ -1374,12 +1620,1375 @@ var Analyse = (function () {
     };
   }
 
+  // Aperçu réduit de l'image pour l'affichage (superposition des étoiles) :
+  // maximum par blocs f×f (les étoiles restent visibles), étirement entre la
+  // médiane (fond) et le 99,95e centile, racine carrée.
+  function apercuImage(rgba, l, h, maxL, maxH) {
+    const f = Math.max(1, Math.ceil(Math.max(l / (maxL || 1400), h / (maxH || 1000))));
+    const L = Math.floor(l / f), H = Math.floor(h / f);
+    const brut = new Uint8Array(L * H), histo = new Uint32Array(256);
+    for (let j = 0; j < H; j++) {
+      for (let i = 0; i < L; i++) {
+        let m = 0;
+        for (let y = j * f; y < j * f + f; y++) {
+          let k = (y * l + i * f) * 4;
+          for (let x = 0; x < f; x++, k += 4) {
+            const v = (54 * rgba[k] + 183 * rgba[k + 1] + 19 * rgba[k + 2]) >> 8;
+            if (v > m) m = v;
+          }
+        }
+        brut[j * L + i] = m; histo[m]++;
+      }
+    }
+    const n = L * H;
+    let cumul = 0, bas = 0, haut = 255;
+    for (let v = 0; v < 256; v++) { cumul += histo[v]; if (cumul >= 0.5 * n) { bas = v; break; } }
+    cumul = 0;
+    for (let v = 0; v < 256; v++) { cumul += histo[v]; if (cumul >= 0.9995 * n) { haut = v; break; } }
+    if (haut <= bas) haut = Math.min(255, bas + 1);
+    const table = new Uint8Array(256);
+    for (let v = 0; v < 256; v++) table[v] = Math.round(255 * Math.sqrt(Math.min(1, Math.max(0, (v - bas) / (haut - bas)))));
+    const octets = new Uint8Array(n);
+    for (let i = 0; i < n; i++) octets[i] = table[brut[i]];
+    return { largeur: L, hauteur: H, facteur: f, octets };
+  }
+
   return {
-    DEFAUTS, LUT, lineaireVersSRGB, luminanceDepuisRGBA,
+    DEFAUTS, LUT, lineaireVersSRGB, luminanceDepuisRGBA, apercuImage,
     mediane, ecartRobuste, fondDeCiel, grilleEn, analyser, zoneDe, agreger,
     // exposées pour les tests unitaires
     _interne: { centroide, hfrEtFlux, fondLocal, elongation, estDouble, ponctualite, composantes, residuEtMasque }
   };
+})();
+</script>
+
+<script id="noyau-ingest">
+/* ===================================================================
+ * Module ingest (partie pure) : contrôle des fichiers JPEG, lecture EXIF,
+ * suivi d'un dossier surveillé (fichier prêt quand sa taille est stable
+ * sur deux lectures). Sans DOM ; la lecture du disque est dans le bloc ui.
+ * =================================================================== */
+var Ingest = (function () {
+  'use strict';
+
+  function estJPEG(nom) { return /\.jpe?g$/i.test(nom || ''); }
+
+  // Tri « naturel » des noms (IMG_9.JPG avant IMG_10.JPG)
+  function comparerNoms(a, b) {
+    return String(a).localeCompare(String(b), 'fr', { numeric: true, sensitivity: 'base' });
+  }
+
+  // Position du marqueur SOS de l'image principale (les vignettes EXIF sont
+  // dans APP1 et sautées par longueur de segment), ou -1.
+  function positionSOS(o) {
+    let p = 2;
+    while (p + 4 <= o.length) {
+      if (o[p] !== 0xff) return -1;
+      const m = o[p + 1];
+      if (m === 0xff) { p++; continue; }           // remplissage
+      if (m === 0xda) return p;                     // SOS
+      if (m === 0xd8 || (m >= 0xd0 && m <= 0xd7) || m === 0x01) { p += 2; continue; }
+      const lg = (o[p + 2] << 8) | o[p + 3];
+      if (lg < 2) return -1;
+      p += 2 + lg;
+    }
+    return -1;
+  }
+
+  // Contrôle d'un fichier JPEG complet : en-tête SOI, puis marqueur de fin
+  // EOI après le début des données de l'image principale (FFD9 ne peut pas
+  // apparaître dans les données compressées : son absence signale un fichier
+  // tronqué).
+  function verifierJPEG(o) {
+    if (!o || o.length < 4 || o[0] !== 0xff || o[1] !== 0xd8) {
+      return { ok: false, code: 'pas-jpeg', message: 'Ce fichier n’est pas une image JPEG.', action: 'Choisissez le fichier .JPG de la pose (l’application ne lit pas le .CR2).' };
+    }
+    const sos = positionSOS(o);
+    if (sos < 0) {
+      return { ok: false, code: 'jpeg-tronque', message: 'Fichier JPEG incomplet ou endommagé (en-tête).', action: 'Attendez la fin de la copie ou recopiez le fichier depuis la carte.' };
+    }
+    for (let i = o.length - 2; i > sos; i--) {
+      if (o[i] === 0xff && o[i + 1] === 0xd9) return { ok: true };
+    }
+    return { ok: false, code: 'jpeg-tronque', message: 'Fichier JPEG incomplet (tronqué).', action: 'Attendez la fin de la copie ou recopiez le fichier depuis la carte.' };
+  }
+
+  // Lecture EXIF minimale : modèle, temps de pose, ouverture, ISO, focale, date.
+  function lireExif(o) {
+    const r = {};
+    try {
+      let p = 2;
+      while (p + 4 <= o.length) {
+        if (o[p] !== 0xff) break;
+        const m = o[p + 1];
+        if (m === 0xda || m === 0xd9) break;
+        const lg = (o[p + 2] << 8) | o[p + 3];
+        if (m === 0xe1 && o[p + 4] === 0x45 && o[p + 5] === 0x78 && o[p + 6] === 0x69 && o[p + 7] === 0x66) {
+          lireTIFF(o, p + 10, p + 2 + lg, r);
+          break;
+        }
+        p += 2 + lg;
+      }
+    } catch (e) { /* EXIF illisible : on s'en passe */ }
+    return r;
+  }
+  function lireTIFF(o, t, fin, r) {
+    const le = o[t] === 0x49;
+    const u16 = function (i) { return le ? o[i] | (o[i + 1] << 8) : (o[i] << 8) | o[i + 1]; };
+    const u32 = function (i) { return le ? (o[i] | (o[i + 1] << 8) | (o[i + 2] << 16)) + o[i + 3] * 16777216 : o[i] * 16777216 + ((o[i + 1] << 16) | (o[i + 2] << 8) | o[i + 3]); };
+    const texte = function (i, n) { let s = ''; for (let k = 0; k < n && o[i + k]; k++) s += String.fromCharCode(o[i + k]); return s.trim(); };
+    const valeur = function (e) {
+      const type = u16(e + 2), n = u32(e + 4);
+      if (type === 2) return texte(n <= 4 ? e + 8 : t + u32(e + 8), n);
+      if (type === 3) return u16(e + 8);
+      if (type === 4) return u32(e + 8);
+      if (type === 5 || type === 10) { const a = t + u32(e + 8), d = u32(a + 4); return d ? u32(a) / d : NaN; }
+      return null;
+    };
+    const ifd = function (off, cb) {
+      const a = t + off;
+      if (a < t || a + 2 > fin) return;
+      const n = u16(a);
+      for (let k = 0; k < n; k++) { const e = a + 2 + 12 * k; if (e + 12 > fin) break; cb(u16(e), e); }
+    };
+    let exifOff = null;
+    ifd(u32(t + 4), function (tag, e) {
+      if (tag === 0x0110) r.modele = valeur(e);
+      else if (tag === 0x8769) exifOff = valeur(e);
+    });
+    if (exifOff) {
+      ifd(exifOff, function (tag, e) {
+        if (tag === 0x829a) r.tempsPose = valeur(e);
+        else if (tag === 0x829d) r.ouverture = valeur(e);
+        else if (tag === 0x8827) r.iso = valeur(e);
+        else if (tag === 0x9003) r.date = valeur(e);
+        else if (tag === 0x920a) r.focale = valeur(e);
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // Dossier surveillé. etat = { vus: Map(chemin -> {taille, lectures, pret}), ignores: Set }
+  // listing : [{ chemin, taille }] à chaque scrutation (toutes les secondes).
+  // Un .jpg est prêt quand sa taille, non nulle, est identique sur deux
+  // lectures successives. Les fichiers présents au démarrage sont ignorés.
+  // ---------------------------------------------------------------
+  function demarrerSuivi(listingInitial) {
+    const etat = { vus: new Map(), ignores: new Set() };
+    for (const f of listingInitial || []) if (estJPEG(f.chemin)) etat.ignores.add(f.chemin);
+    return etat;
+  }
+  function suivre(etat, listing) {
+    const prets = [];
+    for (const f of listing || []) {
+      if (!estJPEG(f.chemin) || etat.ignores.has(f.chemin)) continue;
+      const v = etat.vus.get(f.chemin);
+      if (!v) { etat.vus.set(f.chemin, { taille: f.taille, lectures: 1, pret: false }); continue; }
+      if (v.pret) {
+        // fichier réécrit ou complété après coup : on le suit de nouveau
+        if (f.taille !== v.taille) { v.taille = f.taille; v.lectures = 1; v.pret = false; }
+        continue;
+      }
+      if (f.taille > 0 && f.taille === v.taille) {
+        v.lectures++;
+        if (v.lectures >= 2) { v.pret = true; prets.push(f.chemin); }
+      } else { v.taille = f.taille; v.lectures = 1; }
+    }
+    return prets.sort(comparerNoms);
+  }
+  // Fichier déclaré prêt mais tronqué (copie suspendue) : on le redonnera à la
+  // prochaine lecture de même taille. Renvoie le nombre de relances.
+  function relancer(etat, chemin) {
+    const v = etat.vus.get(chemin);
+    if (!v) return 0;
+    v.pret = false; v.lectures = 1; v.relances = (v.relances || 0) + 1;
+    return v.relances;
+  }
+
+  return { estJPEG, comparerNoms, verifierJPEG, lireExif, demarrerSuivi, suivre, relancer };
+})();
+</script>
+
+<script id="noyau-session">
+/* ===================================================================
+ * Module store (partie pure) : sessions, poses, points de la courbe en V,
+ * export et import CSV / JSON. La persistance IndexedDB est dans le bloc ui.
+ * =================================================================== */
+var Session = (function () {
+  'use strict';
+
+  const FORMAT = 'assistant-mise-au-point-etoile';
+  const REGLAGES_SESSION = { pas: 1, sensInfini: 1, zoneReference: 'global', focale: null };
+
+  function identifiant() {
+    return 's' + Date.now().toString(36) + Math.floor(Math.random() * 1e9).toString(36);
+  }
+
+  function creer(nom, reglages, maintenant) {
+    const d = maintenant ? new Date(maintenant) : new Date();
+    return {
+      id: identifiant(), nom: nom || ('Session du ' + d.toLocaleString('fr-FR', { dateStyle: 'medium', timeStyle: 'short' })),
+      creeLe: d.toISOString(), notes: '', reglages: Object.assign({}, REGLAGES_SESSION, reglages || {}), poses: []
+    };
+  }
+
+  // Résumé compact d'un résultat d'analyse, à conserver dans la session.
+  function resumer(r) {
+    if (!r) return null;
+    const val = function (a) { return a ? { valeur: num(a.valeur), incertitude: num(a.incertitude), dispersion: num(a.dispersion), n: a.n | 0 } : null; };
+    const z = r.zones || {};
+    return {
+      ok: !!r.ok,
+      largeur: r.largeur, hauteur: r.hauteur,
+      hfr: val(r.hfr), fwhm: r.fwhm ? Object.assign(val(r.fwhm), { beta: num(r.fwhm.beta) }) : null,
+      zones: r.zones ? { centre: val(z.centre), bords: val(z.bords), coins: val(z.coins), cellules: (z.cellules || []).map(val) } : null,
+      comptes: r.comptes || null,
+      fond: r.fond || null, rayon: num(r.rayon),
+      diagnostics: (r.diagnostics || []).map(function (d) { return { code: d.code, niveau: d.niveau, message: d.message, action: d.action }; }),
+      duree: r.duree ? num(r.duree.total) : null
+    };
+  }
+  function num(v) { return (typeof v === 'number' && isFinite(v)) ? v : null; }
+
+  function statutDe(mesure) {
+    if (!mesure || !mesure.ok) return 'erreur';
+    return (mesure.diagnostics || []).some(function (d) { return d.niveau === 'alerte'; }) ? 'alerte' : 'ok';
+  }
+
+  // HFR d'une pose pour une zone ('global', 'centre', 'bords', 'coins')
+  function hfrPose(pose, zone) {
+    const m = pose && pose.mesure;
+    if (!m || !m.ok) return null;
+    const a = (!zone || zone === 'global') ? m.hfr : (m.zones && m.zones[zone]);
+    if (!a || !(a.valeur > 0)) return null;
+    return { hfr: a.valeur, s: a.incertitude, n: a.n };
+  }
+
+  function utilisable(pose) {
+    return pose && !pose.exclue && (pose.statut === 'ok' || pose.statut === 'alerte') && typeof pose.position === 'number' && isFinite(pose.position);
+  }
+
+  // Points de la courbe en V, dans l'ordre chronologique.
+  function pointsV(session, zone) {
+    const pts = [];
+    for (const p of session.poses) {
+      if (!utilisable(p)) continue;
+      const h = hfrPose(p, zone || session.reglages.zoneReference);
+      if (!h) continue;
+      pts.push({ x: p.position, hfr: h.hfr, s: h.s || 0, n: h.n, id: p.id });
+    }
+    return pts;
+  }
+
+  // Position proposée pour la prochaine pose : la cible de la consigne si
+  // elle existe (arrondie au dixième), sinon la position précédente plus le pas.
+  function prochainePosition(session, conseil) {
+    if (conseil && typeof conseil.cible === 'number' && isFinite(conseil.cible)) return Math.round(conseil.cible * 10) / 10;
+    const poses = session.poses.filter(function (p) { return typeof p.position === 'number' && isFinite(p.position); });
+    if (!poses.length) return 0;
+    return Math.round((poses[poses.length - 1].position + session.reglages.pas) * 10) / 10;
+  }
+
+  // ---------------------------------------------------------------
+  // Export / import
+  // ---------------------------------------------------------------
+  function versJSON(session) {
+    return JSON.stringify({ format: FORMAT, version: 1, exporteLe: new Date().toISOString(), session }, null, 1);
+  }
+
+  function depuisJSON(texte) {
+    let d;
+    try { d = JSON.parse(texte); } catch (e) { throw new Error('Fichier JSON illisible.'); }
+    const s = d && d.format === FORMAT ? d.session : null;
+    if (!s || !Array.isArray(s.poses)) throw new Error('Ce fichier n’est pas une session exportée par l’application.');
+    const nouvelle = creer(s.nom, s.reglages);
+    nouvelle.nom = String(s.nom || nouvelle.nom);
+    nouvelle.creeLe = s.creeLe || nouvelle.creeLe;
+    nouvelle.notes = String(s.notes || '');
+    nouvelle.poses = s.poses.map(function (p, i) {
+      return {
+        id: String(p.id || ('p' + i)), n: p.n || i + 1, fichier: String(p.fichier || ''), taille: p.taille || null,
+        date: p.date || null, position: typeof p.position === 'number' ? p.position : null, exclue: !!p.exclue,
+        statut: ['ok', 'alerte', 'erreur'].indexOf(p.statut) >= 0 ? p.statut : 'erreur', note: String(p.note || ''),
+        exif: p.exif || {}, mesure: p.mesure || null, erreur: p.erreur || null, apercu: p.apercu || null
+      };
+    });
+    return nouvelle;
+  }
+
+  // CSV au format des tableurs français : séparateur « ; », virgule décimale.
+  function versCSV(session) {
+    const nb = function (v, d) { return (typeof v === 'number' && isFinite(v)) ? v.toFixed(d === undefined ? 3 : d).replace('.', ',') : ''; };
+    const txt = function (v) { const s = String(v === undefined || v === null ? '' : v); return /[;"\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+    const lignes = [[
+      'n', 'fichier', 'position', 'hfr_px', 'hfr_incertitude', 'hfr_centre', 'hfr_bords', 'hfr_coins', 'fwhm_px', 'beta',
+      'etoiles_retenues', 'etoiles_acceptees', 'fond_8bits', 'statut', 'exclue', 'temps_pose_s', 'iso', 'focale_mm', 'diagnostics', 'note'
+    ].join(';')];
+    for (const p of session.poses) {
+      const m = p.mesure || {}, z = m.zones || {}, e = p.exif || {};
+      lignes.push([
+        p.n, txt(p.fichier), nb(p.position, 2),
+        nb(m.hfr && m.hfr.valeur), nb(m.hfr && m.hfr.incertitude),
+        nb(z.centre && z.centre.valeur), nb(z.bords && z.bords.valeur), nb(z.coins && z.coins.valeur),
+        nb(m.fwhm && m.fwhm.valeur), nb(m.fwhm && m.fwhm.beta, 2),
+        m.comptes ? m.comptes.retenues : '', m.comptes ? m.comptes.acceptees : '', m.fond ? m.fond.niveau8bits : '',
+        p.statut, p.exclue ? 'oui' : 'non', nb(e.tempsPose, 4), e.iso || '', nb(e.focale, 0),
+        txt((m.diagnostics || []).map(function (d) { return d.message; }).concat(p.erreur ? [p.erreur.message] : []).join(' | ')),
+        txt(p.note)
+      ].join(';'));
+    }
+    return '﻿' + lignes.join('\r\n') + '\r\n';
+  }
+
+  return { FORMAT, creer, resumer, statutDe, hfrPose, utilisable, pointsV, prochainePosition, versJSON, depuisJSON, versCSV, identifiant };
+})();
+</script>
+
+<script id="worker-colle" type="text/plain">
+/* ===================================================================
+ * Module worker : colle du Web Worker d'analyse. Le worker est créé depuis
+ * un Blob qui concatène noyau-fit, noyau-analyse et ce bloc. Il reçoit les
+ * pixels en transfert (ImageBitmap, ou tampon RGBA si OffscreenCanvas
+ * manque) et renvoie le résultat et un aperçu réduit, eux aussi transférés.
+ * =================================================================== */
+(function () {
+  'use strict';
+  var offscreen = typeof OffscreenCanvas !== 'undefined';
+  self.postMessage({ type: 'pret', offscreen: offscreen });
+  self.onmessage = function (ev) {
+    var m = ev.data;
+    if (!m || m.type !== 'analyser') return;
+    try {
+      var t0 = performance.now(), rgba, l, h;
+      if (m.bitmap) {
+        l = m.bitmap.width; h = m.bitmap.height;
+        var c = new OffscreenCanvas(l, h);
+        var ctx = c.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(m.bitmap, 0, 0);
+        m.bitmap.close();
+        rgba = ctx.getImageData(0, 0, l, h).data;
+      } else {
+        l = m.largeur; h = m.hauteur; rgba = new Uint8ClampedArray(m.pixels);
+      }
+      var tPixels = performance.now() - t0;
+      var resultat = Analyse.analyser({ largeur: l, hauteur: h, rgba: rgba }, m.reglages);
+      if (resultat.duree) resultat.duree.pixels = tPixels;
+      var apercu = Analyse.apercuImage(rgba, l, h, 1400, 1000);
+      var transferts = [apercu.octets.buffer];
+      if (resultat.apercu && resultat.apercu.vignette) transferts.push(resultat.apercu.vignette.buffer);
+      self.postMessage({ type: 'resultat', id: m.id, resultat: resultat, apercuImage: apercu }, transferts);
+    } catch (e) {
+      self.postMessage({ type: 'erreur', id: m.id, message: (e && e.message) || String(e) });
+    }
+  };
+})();
+</script>
+
+<script id="ui">
+/* ===================================================================
+ * Module ui : interface, persistance IndexedDB (store), accès aux fichiers
+ * et dossier surveillé (ingest), pilotage du worker. Seul bloc qui touche
+ * au DOM.
+ * =================================================================== */
+(function () {
+  'use strict';
+  const $ = (s) => document.querySelector(s);
+  const $$ = (s) => Array.from(document.querySelectorAll(s));
+  const F = Fit.formaterNombre;
+  const ROUGE = { r1: '#e00000', r2: '#a00000', r3: '#5c0000', r4: '#2c0000', r5: '#120000' };
+  const attendre = (ms) => new Promise((ok) => setTimeout(ok, ms));
+
+  // Réglages globaux (analyse et affichage), conservés entre les sessions
+  const REGLAGES_DEFAUT = { nMeilleures: 30, seuilSigma: 5, rayonAdaptatif: true, afficherEtoiles: true, luminosite: 80 };
+
+  const etat = {
+    session: null,
+    reglages: Object.assign({}, REGLAGES_DEFAUT),
+    selection: null,                // id de la pose affichée en zone 1 (null : la dernière)
+    fichiers: new Map(),            // id de pose -> File (pour réanalyser), mémoire seulement
+    details: new Map(),             // id de pose -> { etoiles, rejetees, image } (mémoire, 20 dernières)
+    file: [], enCours: false,
+    positionModifiee: false,
+    conseil: null,
+    dossier: null                   // { handle, suivi, actif, nb, derniere }
+  };
+
+  // ---------------------------------------------------------------
+  // Store : IndexedDB (repli en mémoire si indisponible)
+  // ---------------------------------------------------------------
+  const Base = {
+    db: null,
+    ouvrir() {
+      return new Promise((ok) => {
+        let req;
+        try { req = indexedDB.open('assistant-mise-au-point', 1); } catch (e) { ok(null); return; }
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('sessions')) db.createObjectStore('sessions', { keyPath: 'id' });
+          if (!db.objectStoreNames.contains('divers')) db.createObjectStore('divers');
+        };
+        req.onsuccess = () => { this.db = req.result; ok(this.db); };
+        req.onerror = () => ok(null);
+        req.onblocked = () => ok(null);
+      });
+    },
+    tx(nom, mode, fn) {
+      return new Promise((ok, ko) => {
+        if (!this.db) { ok(undefined); return; }
+        let r;
+        try {
+          const t = this.db.transaction(nom, mode);
+          r = fn(t.objectStore(nom));
+          t.oncomplete = () => ok(r ? r.result : undefined);
+          t.onerror = () => ko(t.error);
+          t.onabort = () => ko(t.error);
+        } catch (e) { ko(e); }
+      });
+    },
+    enregistrerSession(s) { return this.tx('sessions', 'readwrite', (st) => st.put(s)); },
+    sessions() { return this.tx('sessions', 'readonly', (st) => st.getAll()).then((a) => a || []); },
+    session(id) { return this.tx('sessions', 'readonly', (st) => st.get(id)); },
+    supprimerSession(id) { return this.tx('sessions', 'readwrite', (st) => st.delete(id)); },
+    lire(cle) { return this.tx('divers', 'readonly', (st) => st.get(cle)); },
+    ecrire(cle, v) { return this.tx('divers', 'readwrite', (st) => st.put(v, cle)); }
+  };
+
+  let minuterieSauvegarde = null;
+  function sauver() {
+    clearTimeout(minuterieSauvegarde);
+    minuterieSauvegarde = setTimeout(() => {
+      Base.enregistrerSession(etat.session).catch((e) => console.warn('Sauvegarde impossible', e));
+      Base.ecrire('sessionCourante', etat.session.id).catch(() => {});
+    }, 200);
+  }
+  function sauverReglages() { Base.ecrire('reglages', etat.reglages).catch(() => {}); }
+
+  // ---------------------------------------------------------------
+  // Worker d'analyse
+  // ---------------------------------------------------------------
+  const Analyseur = {
+    worker: null, enAttente: new Map(), compteur: 0, offscreen: false, pret: null,
+    demarrer() {
+      try {
+        const src = ['noyau-fit', 'noyau-analyse', 'worker-colle'].map((id) => document.getElementById(id).textContent).join('\n;\n');
+        const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+        this.worker = new Worker(url);
+        this.pret = new Promise((ok) => { this.signalPret = ok; });
+        this.worker.onmessage = (e) => this.recevoir(e.data);
+        this.worker.onerror = (e) => {
+          console.error('Worker', e);
+          for (const p of this.enAttente.values()) p.ko(new Error(e.message || 'erreur du module d’analyse'));
+          this.enAttente.clear();
+        };
+      } catch (e) {
+        console.warn('Worker indisponible, analyse dans la page', e);
+        this.worker = null;
+      }
+    },
+    recevoir(m) {
+      if (m.type === 'pret') { this.offscreen = !!m.offscreen; this.signalPret(); return; }
+      const p = this.enAttente.get(m.id);
+      if (!p) return;
+      this.enAttente.delete(m.id);
+      clearTimeout(p.minuterie);
+      if (m.type === 'resultat') p.ok(m); else p.ko(new Error(m.message));
+    },
+    async analyser(bitmap, reglages) {
+      if (this.worker) await Promise.race([this.pret, attendre(3000)]);
+      if (!this.worker) {
+        const px = pixelsDepuisBitmap(bitmap);
+        const resultat = Analyse.analyser({ largeur: px.l, hauteur: px.h, rgba: px.rgba }, reglages);
+        return { resultat, apercuImage: Analyse.apercuImage(px.rgba, px.l, px.h, 1400, 1000) };
+      }
+      const id = ++this.compteur;
+      const promesse = new Promise((ok, ko) => {
+        const minuterie = setTimeout(() => { this.enAttente.delete(id); ko(new Error('délai d’analyse dépassé')); }, 60000);
+        this.enAttente.set(id, { ok, ko, minuterie });
+      });
+      if (this.offscreen) {
+        this.worker.postMessage({ type: 'analyser', id, bitmap, reglages }, [bitmap]);
+      } else {
+        const px = pixelsDepuisBitmap(bitmap);
+        this.worker.postMessage({ type: 'analyser', id, pixels: px.rgba.buffer, largeur: px.l, hauteur: px.h, reglages }, [px.rgba.buffer]);
+      }
+      return promesse;
+    }
+  };
+  function pixelsDepuisBitmap(bitmap) {
+    const c = document.createElement('canvas');
+    c.width = bitmap.width; c.height = bitmap.height;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(bitmap, 0, 0);
+    const d = ctx.getImageData(0, 0, c.width, c.height);
+    bitmap.close && bitmap.close();
+    return { rgba: d.data, l: c.width, h: c.height };
+  }
+  function reglagesAnalyse() {
+    return { nMeilleures: etat.reglages.nMeilleures, seuilSigma: etat.reglages.seuilSigma, rayonAdaptatif: etat.reglages.rayonAdaptatif };
+  }
+
+  // ---------------------------------------------------------------
+  // Arrivée des photos (ingest) : file d'attente d'analyse
+  // ---------------------------------------------------------------
+  function lirePosition() {
+    const v = parseFloat(String($('#position').value).replace(',', '.'));
+    return isFinite(v) ? v : Session.prochainePosition(etat.session, etat.conseil);
+  }
+  function arrondi(v) { return Math.round(v * 100) / 100; }
+
+  // elements : [{ fichier: File, nom }] ; positions : la saisie, puis + pas
+  function enfiler(elements) {
+    if (!elements.length) return;
+    let x = lirePosition();
+    const pas = etat.session.reglages.pas;
+    for (const e of elements) {
+      const n = etat.session.poses.reduce((m, p) => Math.max(m, p.n || 0), 0) + 1;
+      const pose = {
+        id: Session.identifiant(), n, fichier: e.nom || e.fichier.name, taille: e.fichier.size, source: e.source || 'import',
+        date: e.fichier.lastModified || Date.now(), position: arrondi(x), exclue: false,
+        statut: 'attente', note: '', exif: {}, mesure: null, erreur: null, apercu: null
+      };
+      etat.session.poses.push(pose);
+      etat.fichiers.set(pose.id, e.fichier);
+      etat.file.push(pose);
+      x += pas;
+    }
+    etat.positionModifiee = false;
+    etat.selection = null;
+    $('#position').value = arrondi(x);
+    sauver();
+    rendu();
+    traiterFile();
+  }
+
+  async function traiterFile() {
+    if (etat.enCours) return;
+    etat.enCours = true;
+    try {
+      while (etat.file.length) {
+        const pose = etat.file.shift();
+        if (!etat.session.poses.includes(pose)) continue; // supprimée entre-temps
+        await analyserPose(pose);
+      }
+    } finally {
+      etat.enCours = false;
+      majEtatIngest();
+    }
+  }
+
+  async function analyserPose(pose) {
+    const fichier = etat.fichiers.get(pose.id);
+    pose.statut = 'analyse'; pose.erreur = null;
+    majEtatIngest('Analyse de ' + pose.fichier + '…');
+    renduTableau();
+    const t0 = performance.now();
+    try {
+      if (!fichier) throw Object.assign(new Error('fichier indisponible'), { erreur: { code: 'absent', message: 'Fichier plus disponible.', action: 'Réimportez la photo pour la réanalyser.' } });
+      const octets = new Uint8Array(await fichier.arrayBuffer());
+      const v = Ingest.verifierJPEG(octets);
+      if (!v.ok) throw Object.assign(new Error(v.message), { erreur: v });
+      pose.exif = Ingest.lireExif(octets);
+      if (!etat.session.reglages.focale && pose.exif.focale) etat.session.reglages.focale = pose.exif.focale;
+      let bitmap;
+      try {
+        bitmap = await createImageBitmap(new Blob([octets], { type: 'image/jpeg' }), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+      } catch (e) {
+        throw Object.assign(e, { erreur: { code: 'illisible', message: 'Image illisible : le JPEG est endommagé.', action: 'Recopiez le fichier depuis la carte ou refaites la pose.' } });
+      }
+      const m = await Analyseur.analyser(bitmap, reglagesAnalyse());
+      const r = m.resultat;
+      pose.mesure = Session.resumer(r);
+      pose.statut = Session.statutDe(pose.mesure);
+      pose.erreur = r.ok ? null : r.diagnostics[0];
+      pose.apercu = r.apercu ? {
+        cote: r.apercu.cote, x: r.apercu.xVignette, y: r.apercu.yVignette, rayon: r.apercu.rayon,
+        hfr: r.apercu.hfr, fwhm: isFinite(r.apercu.fwhm) ? r.apercu.fwhm : null, ajustement: r.apercu.ajustement,
+        vignette: Array.from(r.apercu.vignette, (v) => +v.toPrecision(4))
+      } : null;
+      etat.details.set(pose.id, { etoiles: r.etoiles, rejetees: r.rejetees, image: m.apercuImage, largeur: r.largeur, hauteur: r.hauteur });
+      if (etat.details.size > 20) etat.details.delete(etat.details.keys().next().value);
+    } catch (e) {
+      console.warn(e);
+      pose.statut = 'erreur';
+      pose.erreur = e.erreur || { code: 'interne', message: 'Analyse impossible : ' + e.message, action: 'Réessayez ; si le problème persiste, exportez la session (JSON) pour le signaler.' };
+      pose.mesure = null; pose.apercu = null;
+    }
+    pose.duree = Math.round(performance.now() - t0);
+    if (etat.dossier && etat.dossier.actif) etat.dossier.nb++;
+    sauver();
+    rendu();
+  }
+
+  // Import manuel (mode B) : sélection ou glisser-déposer
+  function importer(liste) {
+    const tous = Array.from(liste || []);
+    const jpeg = tous.filter((f) => Ingest.estJPEG(f.name) || f.type === 'image/jpeg');
+    if (!jpeg.length) {
+      message('Aucune photo JPEG', tous.length ? 'Les fichiers choisis ne sont pas des JPEG. L’application analyse le JPEG de la pose (RAW+JPEG), pas le .CR2.' : 'Aucun fichier reçu.');
+      return;
+    }
+    jpeg.sort((a, b) => Ingest.comparerNoms(a.name, b.name));
+    enfiler(jpeg.map((f) => ({ fichier: f, nom: f.name })));
+  }
+
+  // Dossier surveillé (mode A) : scrutation toutes les secondes
+  function dossierDisponible() { return 'showDirectoryPicker' in window && window.isSecureContext; }
+
+  async function listerDossier(handle, prefixe, profondeur, sortie) {
+    for await (const [nom, h] of handle.entries()) {
+      if (h.kind === 'file') {
+        if (!Ingest.estJPEG(nom)) continue;
+        const f = await h.getFile();
+        sortie.push({ chemin: prefixe + nom, taille: f.size, handle: h });
+      } else if (h.kind === 'directory' && profondeur < 2) {
+        await listerDossier(h, prefixe + nom + '/', profondeur + 1, sortie);
+      }
+    }
+    return sortie;
+  }
+
+  async function choisirDossier() {
+    if (!dossierDisponible()) {
+      message('Dossier surveillé indisponible',
+        'Ce navigateur ne permet pas de surveiller un dossier. Il faut Chrome ou Edge récent, avec la page ouverte en http://localhost ou en https (voir le README). Utilisez « Importer des photos » en attendant.');
+      return;
+    }
+    if (etat.dossier && etat.dossier.actif) {
+      const ok = await confirmer('Arrêter la surveillance ?', 'Le dossier « ' + etat.dossier.handle.name + ' » n’est plus surveillé. Les poses déjà analysées restent dans la session.', 'Arrêter');
+      if (ok) arreterSurveillance();
+      return;
+    }
+    let handle;
+    try {
+      handle = await window.showDirectoryPicker({ id: 'poses-de-test', mode: 'read' });
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      message('Dossier inaccessible', 'Le navigateur a refusé l’accès au dossier : ' + e.message);
+      return;
+    }
+    Base.ecrire('dossier', handle).catch(() => {});
+    demarrerSurveillance(handle);
+  }
+
+  async function demarrerSurveillance(handle) {
+    arreterSurveillance();
+    let initial;
+    try { initial = await listerDossier(handle, '', 0, []); } catch (e) {
+      message('Dossier inaccessible', 'Lecture du dossier impossible : ' + e.message);
+      return;
+    }
+    const d = etat.dossier = { handle, suivi: Ingest.demarrerSuivi(initial), actif: true, nb: 0, derniere: null, ignores: initial.length };
+    majBoutonDossier();
+    majEtatIngest();
+    const scruter = async () => {
+      if (!d.actif) return;
+      try {
+        const liste = await listerDossier(handle, '', 0, []);
+        d.derniere = new Date();
+        const prets = Ingest.suivre(d.suivi, liste);
+        if (prets.length) {
+          const elements = [];
+          for (const chemin of prets) {
+            const e = liste.find((x) => x.chemin === chemin);
+            if (!e) continue;
+            const fichier = await e.handle.getFile();
+            // copie suspendue : JPEG encore incomplet, on réessaie pendant 10 s
+            const v = Ingest.verifierJPEG(new Uint8Array(await fichier.arrayBuffer()));
+            if (!v.ok && v.code === 'jpeg-tronque' && Ingest.relancer(d.suivi, chemin) <= 10) continue;
+            // fichier déjà vu puis complété ou réécrit : on réanalyse la même pose
+            const existante = etat.session.poses.find((p) => p.source === 'dossier' && p.fichier === chemin);
+            if (existante) {
+              etat.fichiers.set(existante.id, fichier);
+              if (!etat.file.includes(existante)) etat.file.push(existante);
+              traiterFile();
+              continue;
+            }
+            elements.push({ fichier, nom: chemin, source: 'dossier' });
+          }
+          enfiler(elements);
+        }
+        majEtatIngest();
+      } catch (e) {
+        console.warn(e);
+        d.actif = false;
+        majBoutonDossier(); majEtatIngest();
+        message('Surveillance interrompue', 'Le dossier n’est plus lisible (' + e.message + '). Vérifiez qu’il existe toujours, puis relancez la surveillance.');
+        return;
+      }
+      setTimeout(scruter, 1000);
+    };
+    setTimeout(scruter, 1000);
+  }
+  function arreterSurveillance() {
+    if (etat.dossier) etat.dossier.actif = false;
+    majBoutonDossier(); majEtatIngest();
+  }
+  async function reprendreDossier(handle) {
+    try {
+      const p = await handle.requestPermission({ mode: 'read' });
+      if (p === 'granted') demarrerSurveillance(handle);
+    } catch (e) { choisirDossier(); }
+  }
+
+  function majBoutonDossier() {
+    const b = $('#btn-dossier');
+    const actif = etat.dossier && etat.dossier.actif;
+    b.setAttribute('aria-pressed', actif ? 'true' : 'false');
+    b.textContent = actif ? 'Dossier surveillé' : (etat.dossierMemorise ? 'Reprendre « ' + etat.dossierMemorise.name + ' »' : 'Surveiller un dossier');
+  }
+  function majEtatIngest(texte) {
+    const el = $('#etat-ingest');
+    if (texte) { el.textContent = texte; return; }
+    if (etat.enCours || etat.file.length) return;
+    const d = etat.dossier;
+    if (d && d.actif) {
+      el.textContent = 'Dossier « ' + d.handle.name + ' » surveillé' + (d.derniere ? ' — vérifié à ' + d.derniere.toLocaleTimeString('fr-FR') : '') + ' — en attente de la prochaine pose';
+    } else el.textContent = '';
+  }
+
+  // ---------------------------------------------------------------
+  // Rendu
+  // ---------------------------------------------------------------
+  function zoneRef() { return etat.session.reglages.zoneReference || 'global'; }
+  const NOM_ZONE = { global: 'image entière', centre: 'centre', bords: 'bords', coins: 'coins' };
+
+  function rendu() {
+    calculerConseil();
+    renduConsigne();
+    renduPose();
+    renduCourbe();
+    renduTableau();
+    $('#nom-session').textContent = etat.session.nom;
+  }
+
+  function calculerConseil() {
+    const pts = Session.pointsV(etat.session);
+    etat.conseil = Fit.conseiller(pts, { pas: etat.session.reglages.pas, sensInfini: etat.session.reglages.sensInfini });
+    if (!etat.positionModifiee && !etat.file.length) {
+      $('#position').value = Session.prochainePosition(etat.session, etat.conseil.etat === 'vide' ? null : etat.conseil);
+    }
+  }
+
+  function renduConsigne() {
+    const c = etat.conseil, s = etat.session;
+    const bloc = $('#consigne');
+    bloc.className = 'consigne ' + c.etat;
+    let texte = c.message, detail = c.detail || '';
+    const derniere = s.poses[s.poses.length - 1];
+    if (etat.file.length || (derniere && (derniere.statut === 'analyse' || derniere.statut === 'attente'))) {
+      texte = 'Analyse en cours…';
+      detail = '';
+    } else if (derniere && derniere.statut === 'erreur' && derniere.erreur) {
+      texte = 'Dernière pose inutilisable : ' + derniere.erreur.message;
+      detail = (derniere.erreur.action || '') + (c.etat !== 'vide' ? ' Consigne précédente : ' + c.message + '.' : '');
+    }
+    if (c.etat === 'vide' && !s.poses.length) {
+      detail = 'Réglez l’appareil (f/2,8, ISO 1600–3200, 1 à 4 s, RAW+JPEG), visez une étoile brillante, puis importez la photo ou surveillez le dossier d’EOS Utility.';
+    }
+    $('#consigne-texte').textContent = texte;
+    $('#consigne-detail').textContent = detail;
+  }
+
+  function poseAffichee() {
+    const p = etat.session.poses;
+    if (etat.selection) { const q = p.find((x) => x.id === etat.selection); if (q) return q; }
+    return p[p.length - 1] || null;
+  }
+  function posePrecedente(pose) {
+    const p = etat.session.poses;
+    const i = p.indexOf(pose);
+    for (let k = i - 1; k >= 0; k--) if (Session.utilisable(p[k]) && Session.hfrPose(p[k], zoneRef())) return p[k];
+    return null;
+  }
+
+  function renduPose() {
+    const pose = poseAffichee();
+    const derniere = etat.session.poses[etat.session.poses.length - 1];
+    $('#t-pose').textContent = !pose ? 'Dernière pose' : (pose === derniere ? 'Dernière pose' : 'Pose n° ' + pose.n);
+    $('#pose-fichier').textContent = pose ? pose.fichier + (pose.duree ? ' · analysée en ' + F(pose.duree / 1000, 1) + ' s' : '') : '';
+    const note = $('#note-pose');
+    note.hidden = !pose;
+    if (pose && document.activeElement !== note) note.value = pose.note || '';
+    $('#hfr-unite').textContent = 'px HFR' + (zoneRef() !== 'global' ? ' (' + NOM_ZONE[zoneRef()] + ')' : '');
+    const h = pose ? Session.hfrPose(pose, zoneRef()) : null;
+    const enAttente = pose && (pose.statut === 'analyse' || pose.statut === 'attente');
+    $('#hfr-valeur').textContent = h ? F(h.hfr, 2) : (enAttente ? '…' : '');
+    if (!h && !enAttente) $('#hfr-unite').textContent = pose ? 'pas de mesure' : 'HFR : en attente d’une pose';
+    // tendance par rapport à la pose précédente
+    const prec = pose && h ? posePrecedente(pose) : null;
+    const t = prec ? Fit.tendance(Object.assign({}, Session.hfrPose(prec, zoneRef())), Object.assign({}, h)) : null;
+    $('#tendance').textContent = t === 'mieux' ? '▼ mieux que la pose ' + prec.n : (t === 'pire' ? '▲ pire que la pose ' + prec.n : (t === 'stable' ? '= comme la pose ' + prec.n : ''));
+    // informations
+    const infos = [];
+    if (pose) {
+      infos.push('Position ' + F(pose.position, 2) + ' repère' + (Math.abs(pose.position) >= 2 ? 's' : ''));
+      const m = pose.mesure;
+      if (m && m.ok) {
+        if (h) infos.push('Incertitude ± ' + F(h.s || 0, 2) + ' px sur ' + h.n + ' étoiles');
+        const z = m.zones || {};
+        const zv = (a) => a && a.valeur ? F(a.valeur, 2) : '—';
+        infos.push('Centre ' + zv(z.centre) + ' · bords ' + zv(z.bords) + ' · coins ' + zv(z.coins));
+        if (m.fwhm && m.fwhm.valeur) infos.push('FWHM ' + F(m.fwhm.valeur, 2) + ' px' + (m.fwhm.beta ? ' (Moffat β ' + F(m.fwhm.beta, 1) + ')' : ''));
+        if (m.comptes) infos.push(m.comptes.retenues + ' retenues sur ' + m.comptes.acceptees + ' étoiles mesurables');
+        if (m.fond) infos.push('Fond du ciel ' + m.fond.niveau8bits + '/255');
+      }
+      const e = pose.exif || {};
+      const ex = [];
+      if (e.tempsPose) ex.push(e.tempsPose >= 1 ? F(e.tempsPose, 1) + ' s' : '1/' + Math.round(1 / e.tempsPose) + ' s');
+      if (e.ouverture) ex.push('f/' + F(e.ouverture, 1));
+      if (e.iso) ex.push('ISO ' + e.iso);
+      if (e.focale) ex.push(F(e.focale, 0) + ' mm');
+      if (ex.length) infos.push(ex.join(' · '));
+    }
+    $('#infos').innerHTML = '';
+    for (const i of infos) { const d = document.createElement('div'); d.textContent = i; $('#infos').appendChild(d); }
+    // diagnostics
+    const zd = $('#diagnostics');
+    zd.innerHTML = '';
+    const diags = pose ? ((pose.mesure && pose.mesure.diagnostics) || (pose.erreur ? [Object.assign({ niveau: 'erreur' }, pose.erreur)] : [])) : [];
+    for (const d of diags) {
+      const el = document.createElement('div');
+      el.className = 'diag ' + (d.niveau || 'alerte');
+      el.textContent = d.message + ' ';
+      if (d.action) { const a = document.createElement('span'); a.className = 'action'; a.textContent = d.action; el.appendChild(a); }
+      zd.appendChild(el);
+    }
+    $('#btn-image').disabled = !(pose && etat.details.has(pose.id));
+    $('#btn-profil').disabled = !(pose && pose.apercu);
+    dessinerZoom(pose);
+  }
+
+  // Prépare un canvas à la résolution de l'écran
+  function preparer(cv, hauteurCss) {
+    const dpr = window.devicePixelRatio || 1;
+    const l = cv.clientWidth || cv.width, h = hauteurCss || cv.clientHeight || cv.height;
+    cv.width = Math.round(l * dpr); cv.height = Math.round(h * dpr);
+    const ctx = cv.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, l, h);
+    return { ctx, l, h };
+  }
+
+  function dessinerZoom(pose) {
+    const cv = $('#zoom');
+    const { ctx, l, h } = preparer(cv);
+    const a = pose && pose.apercu;
+    if (!a) {
+      ctx.strokeStyle = ROUGE.r3; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(l / 2, h / 2 - 12); ctx.lineTo(l / 2, h / 2 + 12); ctx.moveTo(l / 2 - 12, h / 2); ctx.lineTo(l / 2 + 12, h / 2); ctx.stroke();
+      return;
+    }
+    const c = a.cote, v = a.vignette;
+    let mx = 0;
+    for (const x of v) if (x > mx) mx = x;
+    const img = ctx.createImageData(c, c);
+    for (let i = 0; i < c * c; i++) {
+      const t = mx > 0 ? Math.sqrt(Math.max(0, v[i]) / mx) : 0;
+      img.data[i * 4] = Math.round(235 * t); img.data[i * 4 + 1] = 0; img.data[i * 4 + 2] = 0; img.data[i * 4 + 3] = 255;
+    }
+    const tmp = document.createElement('canvas'); tmp.width = c; tmp.height = c;
+    tmp.getContext('2d').putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(tmp, 0, 0, l, h);
+    // cercle de rayon HFR
+    const k = l / c;
+    ctx.strokeStyle = ROUGE.r2; ctx.lineWidth = 1.5; ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.arc((a.x + 0.5) * k, (a.y + 0.5) * k, a.hfr * k, 0, 2 * Math.PI); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Graduations « rondes »
+  function graduations(min, max, n) {
+    const brut = (max - min) / Math.max(1, n), p = Math.pow(10, Math.floor(Math.log10(brut)));
+    const pas = [1, 2, 2.5, 5, 10].map((k) => k * p).find((k) => k >= brut) || 10 * p;
+    const t = [];
+    for (let v = Math.ceil(min / pas) * pas; v <= max + 1e-9; v += pas) t.push(+v.toFixed(10));
+    return t;
+  }
+
+  function renduCourbe() {
+    if (!etat.session || !etat.conseil) return; // ResizeObserver avant le premier rendu (session en cours de chargement)
+    const cv = $('#courbe');
+    const { ctx, l, h } = preparer(cv);
+    const s = etat.session, c = etat.conseil;
+    const pts = Session.pointsV(s);
+    const exclus = s.poses.filter((p) => p.exclue && Session.hfrPose(p, zoneRef()) && isFinite(p.position))
+      .map((p) => ({ x: p.position, hfr: Session.hfrPose(p, zoneRef()).hfr }));
+    ctx.font = '15px system-ui, sans-serif';
+    if (!pts.length && !exclus.length) {
+      ctx.fillStyle = ROUGE.r2; ctx.textAlign = 'center';
+      ctx.fillText('La courbe apparaît dès les premières poses.', l / 2, h / 2);
+      $('#legende').textContent = '';
+      return;
+    }
+    const aj = c.ajustement;
+    const tous = pts.concat(exclus);
+    let xmin = Math.min(...tous.map((p) => p.x)), xmax = Math.max(...tous.map((p) => p.x));
+    if (aj && isFinite(aj.x0)) { xmin = Math.min(xmin, aj.x0 - aj.sx0); xmax = Math.max(xmax, aj.x0 + aj.sx0); }
+    if (c.cible !== null && isFinite(c.cible)) { xmin = Math.min(xmin, c.cible); xmax = Math.max(xmax, c.cible); }
+    const marge = Math.max(0.5 * s.reglages.pas, 0.08 * (xmax - xmin));
+    xmin -= marge; xmax += marge;
+    if (xmax - xmin < 2 * s.reglages.pas) { const m = (xmin + xmax) / 2; xmin = m - s.reglages.pas; xmax = m + s.reglages.pas; }
+    const ymax = 1.12 * Math.max(...tous.map((p) => p.hfr + (p.s || 0)));
+    const G = { g: 58, d: 14, h: 18, b: 46 };
+    const X = (x) => G.g + (x - xmin) / (xmax - xmin) * (l - G.g - G.d);
+    const Y = (y) => h - G.b - y / ymax * (h - G.h - G.b);
+    // axes et graduations
+    ctx.strokeStyle = ROUGE.r4; ctx.fillStyle = ROUGE.r2; ctx.lineWidth = 1;
+    ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    for (const t of graduations(0, ymax, 5)) {
+      ctx.beginPath(); ctx.moveTo(G.g, Y(t)); ctx.lineTo(l - G.d, Y(t)); ctx.stroke();
+      ctx.fillText(F(t, 1), G.g - 8, Y(t));
+    }
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    for (const t of graduations(xmin, xmax, Math.max(4, Math.min(12, Math.round((l - 80) / 70))))) {
+      ctx.beginPath(); ctx.moveTo(X(t), G.h); ctx.lineTo(X(t), h - G.b); ctx.stroke();
+      ctx.fillText(F(t, 2), X(t), h - G.b + 6);
+    }
+    ctx.fillText('Position de bague (repères)', (G.g + l - G.d) / 2, h - 20);
+    ctx.save(); ctx.translate(14, (G.h + h - G.b) / 2); ctx.rotate(-Math.PI / 2); ctx.textBaseline = 'middle';
+    ctx.fillText('HFR (px)', 0, 0); ctx.restore();
+    // optimum : bande d'incertitude et trait
+    if (aj && (c.etat === 'trouve' || c.etat === 'valide')) {
+      ctx.fillStyle = ROUGE.r4;
+      ctx.fillRect(X(aj.x0 - aj.sx0), G.h, Math.max(2, X(aj.x0 + aj.sx0) - X(aj.x0 - aj.sx0)), h - G.h - G.b);
+      ctx.strokeStyle = ROUGE.r1; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(X(aj.x0), G.h); ctx.lineTo(X(aj.x0), h - G.b); ctx.stroke();
+      ctx.fillStyle = ROUGE.r1; ctx.textBaseline = 'top'; ctx.font = 'bold 16px system-ui, sans-serif';
+      const lab = 'optimum ' + F(aj.x0, 1) + ' ± ' + F(Math.max(aj.sx0, 0.05), aj.sx0 < 0.1 ? 2 : 1);
+      ctx.textAlign = X(aj.x0) > l - 160 ? 'right' : 'left';
+      ctx.fillText(lab, X(aj.x0) + (ctx.textAlign === 'right' ? -6 : 6), G.h + 2);
+      ctx.font = '15px system-ui, sans-serif';
+    }
+    // courbe ajustée
+    if (aj) {
+      ctx.strokeStyle = (c.etat === 'trouve' || c.etat === 'valide') ? ROUGE.r1 : ROUGE.r2;
+      ctx.lineWidth = 2; ctx.setLineDash(c.etat === 'exploration' ? [6, 5] : []);
+      ctx.beginPath();
+      for (let i = 0; i <= 200; i++) {
+        const x = xmin + (xmax - xmin) * i / 200, y = aj.evaluer(x);
+        if (y > ymax * 1.05) { ctx.stroke(); ctx.beginPath(); continue; }
+        if (i === 0) ctx.moveTo(X(x), Y(y)); else ctx.lineTo(X(x), Y(y));
+      }
+      ctx.stroke(); ctx.setLineDash([]);
+    }
+    // prochaine position (exploration)
+    if (c.etat === 'exploration' && c.cible !== null && isFinite(c.cible)) {
+      ctx.fillStyle = ROUGE.r2;
+      const xc = X(c.cible);
+      ctx.beginPath(); ctx.moveTo(xc, h - G.b - 2); ctx.lineTo(xc - 9, h - G.b - 16); ctx.lineTo(xc + 9, h - G.b - 16); ctx.closePath(); ctx.fill();
+    }
+    // points
+    for (const p of exclus) {
+      ctx.strokeStyle = ROUGE.r3; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(X(p.x), Y(p.hfr), 6, 0, 2 * Math.PI); ctx.stroke();
+    }
+    const affichee = poseAffichee();
+    for (const p of pts) {
+      ctx.strokeStyle = ROUGE.r1; ctx.fillStyle = ROUGE.r1; ctx.lineWidth = 2;
+      if (p.s > 0) { ctx.beginPath(); ctx.moveTo(X(p.x), Y(p.hfr - p.s)); ctx.lineTo(X(p.x), Y(p.hfr + p.s)); ctx.stroke(); }
+      ctx.beginPath(); ctx.arc(X(p.x), Y(p.hfr), 6, 0, 2 * Math.PI); ctx.fill();
+      if (affichee && p.id === affichee.id) { ctx.beginPath(); ctx.arc(X(p.x), Y(p.hfr), 11, 0, 2 * Math.PI); ctx.stroke(); }
+    }
+    // légende : optimum par zone (courbure de champ)
+    const parZone = [];
+    for (const z of ['centre', 'bords', 'coins']) {
+      const pz = Session.pointsV(s, z);
+      const cz = Fit.conseiller(pz, { pas: s.reglages.pas, sensInfini: s.reglages.sensInfini });
+      if (cz.etat === 'trouve' || cz.etat === 'valide') parZone.push(NOM_ZONE[z] + ' ' + F(cz.ajustement.x0, 1));
+    }
+    let leg = 'Référence : ' + NOM_ZONE[zoneRef()] + '. ' + pts.length + ' pose' + (pts.length > 1 ? 's' : '') + ' utilisée' + (pts.length > 1 ? 's' : '') + '.';
+    if (aj && (c.etat === 'trouve' || c.etat === 'valide')) leg += ' HFR minimal attendu ' + F(aj.a, 2) + ' px.';
+    if (parZone.length) leg += ' Optimum par zone : ' + parZone.join(' · ') + '.';
+    $('#legende').textContent = leg;
+  }
+
+  const LIBELLE_STATUT = { ok: 'OK', alerte: 'Alerte', erreur: 'Erreur', analyse: 'Analyse…', attente: 'En attente' };
+
+  function renduTableau() {
+    const corps = $('#corps-tableau');
+    const poses = etat.session.poses;
+    $('#tableau-vide').hidden = poses.length > 0;
+    $('#th-hfr').textContent = 'HFR' + (zoneRef() !== 'global' ? ' (' + NOM_ZONE[zoneRef()] + ')' : '');
+    const actif = document.activeElement;
+    if (actif && actif.closest && actif.closest('#corps-tableau') && actif.tagName === 'INPUT') return; // ne pas casser une saisie en cours
+    corps.innerHTML = '';
+    const affichee = poseAffichee();
+    for (const p of poses.slice().reverse()) {
+      const tr = document.createElement('tr');
+      if (affichee && p.id === affichee.id) tr.className = 'choisie';
+      if (p.exclue) tr.classList.add('exclue');
+      // pose en erreur : pas de valeurs partielles (une « étoile » isolée n'est pas une mesure)
+      const m = p.statut === 'erreur' ? null : p.mesure, z = (m && m.zones) || {};
+      // décimales fixes dans le tableau : les colonnes restent alignées
+      const fixe = (x, d) => x.toFixed(d).replace('.', ',');
+      const v = (a, d) => (a && a.valeur) ? fixe(a.valeur, d === undefined ? 2 : d) : '—';
+      const h = Session.hfrPose(p, zoneRef());
+      const cellules = [
+        p.n, null,
+        h ? fixe(h.hfr, 2) + (h.s ? ' ± ' + fixe(h.s, 2) : '') : '—',
+        v(z.centre), v(z.bords), v(z.coins), v(m && m.fwhm),
+        p.mesure && p.mesure.comptes ? (m ? p.mesure.comptes.retenues + ' / ' : '') + p.mesure.comptes.acceptees : '—',
+        p.exclue ? 'Exclue' : (LIBELLE_STATUT[p.statut] || p.statut),
+        p.fichier
+      ];
+      cellules.forEach((t, i) => {
+        const td = document.createElement('td');
+        if (i === 1) {
+          const inp = document.createElement('input');
+          inp.type = 'number'; inp.step = '0.1'; inp.value = p.position; inp.setAttribute('aria-label', 'Position de la pose ' + p.n);
+          inp.addEventListener('click', (e) => e.stopPropagation());
+          inp.addEventListener('change', () => {
+            const x = parseFloat(String(inp.value).replace(',', '.'));
+            if (isFinite(x)) { p.position = arrondi(x); sauver(); }
+            inp.blur(); rendu();
+          });
+          td.appendChild(inp);
+        } else td.textContent = t;
+        if (i >= 8) td.className = 'g';
+        if (i === 8 && p.erreur) td.title = p.erreur.message;
+        tr.appendChild(td);
+      });
+      const ta = document.createElement('td'); ta.className = 'actions';
+      const bEx = document.createElement('button');
+      bEx.textContent = p.exclue ? 'Inclure' : 'Exclure';
+      bEx.title = p.exclue ? 'Réintégrer la pose dans la courbe' : 'Écarter la pose de la courbe (nuage, bougé…)';
+      bEx.addEventListener('click', (e) => { e.stopPropagation(); p.exclue = !p.exclue; sauver(); rendu(); });
+      const bSup = document.createElement('button');
+      bSup.textContent = '✕'; bSup.setAttribute('aria-label', 'Supprimer la pose ' + p.n);
+      bSup.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (await confirmer('Supprimer la pose ' + p.n + ' ?', 'La pose ' + p.fichier + ' sera retirée de la session.', 'Supprimer')) {
+          etat.session.poses.splice(etat.session.poses.indexOf(p), 1);
+          etat.fichiers.delete(p.id); etat.details.delete(p.id);
+          if (etat.selection === p.id) etat.selection = null;
+          sauver(); rendu();
+        }
+      });
+      ta.append(bEx, ' ', bSup);
+      tr.appendChild(ta);
+      tr.addEventListener('click', () => {
+        const derniere = poses[poses.length - 1];
+        etat.selection = (p === derniere) ? null : p.id;
+        renduPose(); renduCourbe(); renduTableau();
+      });
+      corps.appendChild(tr);
+    }
+  }
+
+  // Image avec les étoiles retenues superposées
+  function ouvrirImage() {
+    const pose = poseAffichee();
+    const d = pose && etat.details.get(pose.id);
+    if (!d) return;
+    $('#dlg-image').showModal();
+    dessinerImage();
+  }
+  function dessinerImage() {
+    const pose = poseAffichee();
+    const d = pose && etat.details.get(pose.id);
+    if (!d) return;
+    const im = d.image, cv = $('#image-canvas');
+    const lMax = cv.clientWidth || 900, hMax = Math.max(200, window.innerHeight * 0.94 - 150);
+    const k = Math.min(lMax / im.largeur, hMax / im.hauteur);
+    cv.style.height = Math.round(im.hauteur * k) + 'px';
+    const { ctx, l, h } = preparer(cv, Math.round(im.hauteur * k));
+    const id = ctx.createImageData(im.largeur, im.hauteur);
+    for (let i = 0; i < im.octets.length; i++) { id.data[i * 4] = Math.round(im.octets[i] * 0.92); id.data[i * 4 + 3] = 255; }
+    const tmp = document.createElement('canvas'); tmp.width = im.largeur; tmp.height = im.hauteur;
+    tmp.getContext('2d').putImageData(id, 0, 0);
+    ctx.drawImage(tmp, 0, 0, l, h);
+    const ech = l / d.largeur;
+    // grille des zones
+    ctx.strokeStyle = ROUGE.r3; ctx.setLineDash([3, 6]); ctx.lineWidth = 1;
+    for (const f of [1 / 3, 2 / 3]) {
+      ctx.beginPath(); ctx.moveTo(f * l, 0); ctx.lineTo(f * l, h); ctx.moveTo(0, f * h); ctx.lineTo(l, f * h); ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    let nRet = 0;
+    if (etat.reglages.afficherEtoiles) {
+      for (const r of d.rejetees) {
+        ctx.strokeStyle = ROUGE.r3; ctx.lineWidth = 1;
+        const x = r.x * ech, y = r.y * ech;
+        ctx.beginPath(); ctx.moveTo(x - 3, y - 3); ctx.lineTo(x + 3, y + 3); ctx.moveTo(x + 3, y - 3); ctx.lineTo(x - 3, y + 3); ctx.stroke();
+      }
+      for (const e of d.etoiles) {
+        ctx.strokeStyle = e.retenue ? ROUGE.r1 : ROUGE.r2; ctx.lineWidth = e.retenue ? 2 : 1;
+        if (e.retenue) nRet++;
+        ctx.beginPath(); ctx.arc(e.x * ech, e.y * ech, Math.max(e.retenue ? 7 : 4, 2.5 * e.hfr * ech), 0, 2 * Math.PI); ctx.stroke();
+      }
+    }
+    $('#t-image').textContent = 'Pose n° ' + pose.n + ' — ' + pose.fichier;
+    $('#image-legende').textContent = etat.reglages.afficherEtoiles
+      ? nRet + ' étoiles retenues (cercles épais), ' + (d.etoiles.length - nRet) + ' autres mesurées, ' + d.rejetees.length + ' rejetées (croix)'
+      : 'Étoiles masquées';
+    $('#image-etoiles').setAttribute('aria-pressed', etat.reglages.afficherEtoiles ? 'true' : 'false');
+  }
+
+  // Profil radial de l'étoile de l'aperçu (F8)
+  function ouvrirProfil() {
+    const pose = poseAffichee();
+    if (!pose || !pose.apercu) return;
+    $('#dlg-profil').showModal();
+    const a = pose.apercu, cv = $('#profil-canvas');
+    const { ctx, l, h } = preparer(cv, 380);
+    const pts = [];
+    for (let j = 0; j < a.cote; j++) for (let i = 0; i < a.cote; i++) pts.push([Math.hypot(i - a.x, j - a.y), a.vignette[j * a.cote + i]]);
+    const aj = a.ajustement;
+    const modele = (r) => (aj.fond || 0) + aj.A * (aj.modele === 'moffat' ? Math.pow(1 + r * r / (aj.alpha * aj.alpha), -aj.beta) : Math.exp(-r * r / (2 * aj.sigma * aj.sigma)));
+    // échelles : le pic du modèle (non intégré sur le pixel) dépasse souvent le pixel le plus brillant
+    const rmax = Math.min(a.rayon * 1.3, a.cote / 2, Math.max(6, 4 * a.hfr + 2));
+    const vmax = Math.max(Math.max(...pts.map((p) => p[1])), aj && isFinite(modele(0)) ? modele(0) : 0) * 1.08, vmin = Math.min(0, ...pts.map((p) => p[1]));
+    const G = { g: 70, d: 14, h: 14, b: 46 };
+    const X = (r) => G.g + r / rmax * (l - G.g - G.d), Y = (v) => h - G.b - (v - vmin) / (vmax - vmin) * (h - G.h - G.b);
+    ctx.font = '15px system-ui, sans-serif'; ctx.strokeStyle = ROUGE.r4; ctx.fillStyle = ROUGE.r2; ctx.lineWidth = 1;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    for (const t of graduations(0, rmax, 8)) { ctx.beginPath(); ctx.moveTo(X(t), G.h); ctx.lineTo(X(t), h - G.b); ctx.stroke(); ctx.fillText(F(t, 1), X(t), h - G.b + 6); }
+    ctx.fillText('Distance au centre (px)', (G.g + l) / 2, h - 20);
+    ctx.beginPath(); ctx.moveTo(G.g, Y(0)); ctx.lineTo(l - G.d, Y(0)); ctx.stroke();
+    ctx.fillStyle = ROUGE.r2;
+    for (const [r, v] of pts) if (r <= rmax) { ctx.beginPath(); ctx.arc(X(r), Y(v), 2.2, 0, 2 * Math.PI); ctx.fill(); }
+    if (aj) {
+      ctx.strokeStyle = ROUGE.r1; ctx.lineWidth = 2; ctx.beginPath();
+      for (let i = 0; i <= 200; i++) {
+        const r = rmax * i / 200;
+        const v = modele(r);
+        if (i === 0) ctx.moveTo(X(r), Y(v)); else ctx.lineTo(X(r), Y(v));
+      }
+      ctx.stroke();
+    }
+    ctx.strokeStyle = ROUGE.r2; ctx.setLineDash([5, 5]);
+    ctx.beginPath(); ctx.moveTo(X(a.hfr), G.h); ctx.lineTo(X(a.hfr), h - G.b); ctx.stroke(); ctx.setLineDash([]);
+    $('#t-profil').textContent = 'Profil radial — pose n° ' + pose.n;
+    $('#profil-legende').textContent = 'Points : pixels de l’étoile la plus brillante retenue. Trait plein : ' +
+      (aj ? (aj.modele === 'moffat' ? 'profil de Moffat ajusté (β ' + F(aj.beta, 1) + ')' : 'gaussienne ajustée') : 'pas d’ajustement') +
+      '. Tirets : HFR ' + F(a.hfr, 2) + ' px' + (a.fwhm ? ' ; FWHM ' + F(a.fwhm, 2) + ' px' : '') + '.' +
+      // loin du point, l'étoile est un disque à bord net : aucun profil en cloche ne lui correspond
+      (a.hfr > 3 ? ' Étoile défocalisée (disque) : la FWHM y est peu significative, fiez-vous au HFR.' : '');
+  }
+
+  // ---------------------------------------------------------------
+  // Dialogues : message, confirmation, réglages, sessions
+  // ---------------------------------------------------------------
+  function message(titre, texte) { return confirmer(titre, texte, 'OK', true); }
+  function confirmer(titre, texte, oui, seul) {
+    const d = $('#dlg-message');
+    $('#t-message').textContent = titre; $('#m-texte').textContent = texte;
+    $('#m-oui').textContent = oui || 'OK';
+    $('#m-non').hidden = !!seul;
+    return new Promise((ok) => {
+      const fin = (v) => { d.close(); $('#m-oui').onclick = $('#m-non').onclick = null; d.oncancel = null; ok(v); };
+      $('#m-oui').onclick = () => fin(true);
+      $('#m-non').onclick = () => fin(false);
+      d.oncancel = (e) => { e.preventDefault(); fin(false); };
+      d.showModal();
+    });
+  }
+
+  function renduReglages() {
+    const s = etat.session.reglages, r = etat.reglages;
+    $('#r-pas').value = s.pas;
+    $$('[data-sens]').forEach((b) => b.setAttribute('aria-pressed', String(+b.dataset.sens === s.sensInfini)));
+    $$('[data-zone]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.zone === (s.zoneReference || 'global'))));
+    $('#r-n').value = r.nMeilleures;
+    $('#r-seuil').value = r.seuilSigma;
+    $$('[data-adapt]').forEach((b) => b.setAttribute('aria-pressed', String((b.dataset.adapt === '1') === r.rayonAdaptatif)));
+    $$('[data-etoiles]').forEach((b) => b.setAttribute('aria-pressed', String((b.dataset.etoiles === '1') === r.afficherEtoiles)));
+    const n = etat.session.poses.filter((p) => etat.fichiers.has(p.id)).length;
+    $('#r-reanalyser').disabled = !n;
+    $('#r-reanalyser').textContent = 'Réanalyser la session' + (n ? ' (' + n + ' photo' + (n > 1 ? 's' : '') + ')' : '');
+    const info = [];
+    info.push('Dossier surveillé : ' + (dossierDisponible() ? 'disponible.' : 'indisponible dans ce navigateur ou hors de http://localhost / https.'));
+    info.push('Hors ligne : ' + etat.horsLigne + '.');
+    info.push('Stockage des sessions : ' + (Base.db ? 'IndexedDB (sur cet ordinateur).' : 'indisponible, les sessions seront perdues à la fermeture (exportez-les).'));
+    info.push('Aucune photo ni mesure n’est envoyée sur le réseau.');
+    $('#r-info').textContent = info.join(' ');
+  }
+
+  async function renduSessions() {
+    const s = etat.session;
+    $('#s-nom').value = s.nom;
+    $('#s-focale').value = s.reglages.focale || '';
+    $('#s-notes').value = s.notes || '';
+    const liste = (await Base.sessions()).sort((a, b) => String(b.creeLe).localeCompare(String(a.creeLe)));
+    if (!liste.some((x) => x.id === s.id)) liste.unshift(s);
+    const cadre = $('#s-liste');
+    cadre.innerHTML = '';
+    for (const x of liste) {
+      const it = document.createElement('div');
+      it.className = 'item' + (x.id === s.id ? ' courante' : '');
+      const nom = document.createElement('div'); nom.className = 'nom';
+      nom.textContent = x.nom + ' — ' + x.poses.length + ' pose' + (x.poses.length > 1 ? 's' : '');
+      it.appendChild(nom);
+      if (x.id !== s.id) {
+        const bO = document.createElement('button'); bO.textContent = 'Ouvrir';
+        bO.onclick = async () => { await ouvrirSession(x); renduSessions(); };
+        const bS = document.createElement('button'); bS.textContent = 'Supprimer';
+        bS.onclick = async () => {
+          $('#dlg-sessions').close();
+          if (await confirmer('Supprimer la session ?', '« ' + x.nom + ' » et ses ' + x.poses.length + ' poses seront effacées de cet ordinateur.', 'Supprimer')) await Base.supprimerSession(x.id);
+          $('#dlg-sessions').showModal(); renduSessions();
+        };
+        it.append(bO, bS);
+      } else {
+        const t = document.createElement('span'); t.className = 'aide'; t.textContent = 'session ouverte'; it.appendChild(t);
+      }
+      cadre.appendChild(it);
+    }
+  }
+
+  async function ouvrirSession(s) {
+    etat.session = s;
+    etat.selection = null; etat.positionModifiee = false;
+    etat.fichiers.clear(); etat.details.clear(); etat.file = [];
+    // une pose restée « en analyse » (fermeture pendant l'analyse) ne le sera jamais
+    for (const p of s.poses) if (p.statut === 'analyse' || p.statut === 'attente') { p.statut = 'erreur'; p.erreur = { code: 'interrompue', message: 'Analyse interrompue.', action: 'Réimportez la photo.' }; }
+    await Base.ecrire('sessionCourante', s.id).catch(() => {});
+    rendu();
+  }
+
+  function telecharger(nom, contenu, type) {
+    const url = URL.createObjectURL(new Blob([contenu], { type }));
+    const a = document.createElement('a');
+    a.href = url; a.download = nom;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+  function nomFichier(ext) {
+    return (etat.session.nom || 'session').replace(/[^\p{L}\p{N}_-]+/gu, '_').replace(/^_+|_+$/g, '') + '.' + ext;
+  }
+
+  // ---------------------------------------------------------------
+  // Événements
+  // ---------------------------------------------------------------
+  function brancher() {
+    $('#btn-importer').onclick = () => $('#fichiers').click();
+    $('#fichiers').onchange = (e) => { importer(e.target.files); e.target.value = ''; };
+    $('#btn-dossier').onclick = () => {
+      if (!(etat.dossier && etat.dossier.actif) && etat.dossierMemorise) reprendreDossier(etat.dossierMemorise);
+      else choisirDossier();
+    };
+    // glisser-déposer sur toute la page
+    let profondeur = 0;
+    window.addEventListener('dragenter', (e) => { if (e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')) { profondeur++; $('#depot').classList.add('actif'); } });
+    window.addEventListener('dragleave', () => { profondeur = Math.max(0, profondeur - 1); if (!profondeur) $('#depot').classList.remove('actif'); });
+    window.addEventListener('dragover', (e) => e.preventDefault());
+    window.addEventListener('drop', (e) => { e.preventDefault(); profondeur = 0; $('#depot').classList.remove('actif'); if (e.dataTransfer) importer(e.dataTransfer.files); });
+
+    // position de la prochaine pose
+    const pos = $('#position');
+    pos.addEventListener('input', () => { etat.positionModifiee = true; });
+    const decaler = (k) => { const v = lirePosition() + k * etat.session.reglages.pas; pos.value = arrondi(v); etat.positionModifiee = true; };
+    $('#pos-moins').onclick = () => decaler(-1);
+    $('#pos-plus').onclick = () => decaler(1);
+
+    $('#note-pose').addEventListener('change', (e) => { const p = poseAffichee(); if (p) { p.note = e.target.value; sauver(); } });
+    $('#btn-image').onclick = ouvrirImage;
+    $('#btn-profil').onclick = ouvrirProfil;
+    $('#zoom').onclick = ouvrirProfil;
+    $('#image-fermer').onclick = () => $('#dlg-image').close();
+    $('#image-etoiles').onclick = () => { etat.reglages.afficherEtoiles = !etat.reglages.afficherEtoiles; sauverReglages(); dessinerImage(); };
+    $('#profil-fermer').onclick = () => $('#dlg-profil').close();
+
+    // luminosité
+    const lum = $('#lum');
+    lum.value = etat.reglages.luminosite;
+    const appliquerLum = () => { document.documentElement.style.setProperty('--lum', String(lum.value / 100)); };
+    lum.addEventListener('input', () => { etat.reglages.luminosite = +lum.value; appliquerLum(); });
+    lum.addEventListener('change', sauverReglages);
+    appliquerLum();
+
+    // réglages
+    $('#btn-reglages').onclick = () => { renduReglages(); $('#dlg-reglages').showModal(); };
+    $('#r-fermer').onclick = () => $('#dlg-reglages').close();
+    const majPas = (v) => { if (isFinite(v) && v > 0) { etat.session.reglages.pas = arrondi(v); sauver(); rendu(); } renduReglages(); };
+    $('#r-pas').onchange = (e) => majPas(parseFloat(String(e.target.value).replace(',', '.')));
+    $$('[data-pas]').forEach((b) => { b.onclick = () => majPas(etat.session.reglages.pas + (b.dataset.pas === '+' ? 0.5 : -0.5)); });
+    $$('[data-sens]').forEach((b) => { b.onclick = () => { etat.session.reglages.sensInfini = +b.dataset.sens; sauver(); rendu(); renduReglages(); }; });
+    $$('[data-zone]').forEach((b) => { b.onclick = () => { etat.session.reglages.zoneReference = b.dataset.zone; sauver(); rendu(); renduReglages(); }; });
+    $('#r-n').onchange = (e) => { const v = parseInt(e.target.value, 10); if (v >= 3 && v <= 500) { etat.reglages.nMeilleures = v; sauverReglages(); } renduReglages(); };
+    $('#r-seuil').onchange = (e) => { const v = parseFloat(String(e.target.value).replace(',', '.')); if (v >= 2 && v <= 20) { etat.reglages.seuilSigma = v; sauverReglages(); } renduReglages(); };
+    $$('[data-adapt]').forEach((b) => { b.onclick = () => { etat.reglages.rayonAdaptatif = b.dataset.adapt === '1'; sauverReglages(); renduReglages(); }; });
+    $$('[data-etoiles]').forEach((b) => { b.onclick = () => { etat.reglages.afficherEtoiles = b.dataset.etoiles === '1'; sauverReglages(); renduReglages(); }; });
+    $('#r-reanalyser').onclick = () => {
+      $('#dlg-reglages').close();
+      for (const p of etat.session.poses) if (etat.fichiers.has(p.id) && !etat.file.includes(p)) { p.statut = 'attente'; etat.file.push(p); }
+      rendu(); traiterFile();
+    };
+
+    // sessions
+    $('#btn-sessions').onclick = () => { renduSessions(); $('#dlg-sessions').showModal(); };
+    $('#s-fermer').onclick = () => $('#dlg-sessions').close();
+    $('#s-nom').onchange = (e) => { etat.session.nom = e.target.value.trim() || etat.session.nom; sauver(); rendu(); };
+    $('#s-focale').onchange = (e) => { const v = parseFloat(e.target.value); etat.session.reglages.focale = v > 0 ? v : null; sauver(); };
+    $('#s-notes').onchange = (e) => { etat.session.notes = e.target.value; sauver(); };
+    $('#s-csv').onclick = () => telecharger(nomFichier('csv'), Session.versCSV(etat.session), 'text/csv;charset=utf-8');
+    $('#s-json').onclick = () => telecharger(nomFichier('json'), Session.versJSON(etat.session), 'application/json');
+    $('#s-importer').onclick = () => $('#fichier-json').click();
+    $('#fichier-json').onchange = async (e) => {
+      const f = e.target.files[0]; e.target.value = '';
+      if (!f) return;
+      try {
+        const s = Session.depuisJSON(await f.text());
+        await Base.enregistrerSession(s);
+        await ouvrirSession(s);
+        renduSessions();
+      } catch (err) { $('#dlg-sessions').close(); message('Import impossible', err.message); }
+    };
+    $('#s-nouvelle').onclick = async () => {
+      const s = Session.creer(null, { pas: etat.session.reglages.pas, sensInfini: etat.session.reglages.sensInfini, zoneReference: etat.session.reglages.zoneReference });
+      await Base.enregistrerSession(s).catch(() => {});
+      await ouvrirSession(s);
+      $('#dlg-sessions').close();
+    };
+
+    // redessin des canvas quand la taille change
+    if ('ResizeObserver' in window) new ResizeObserver(() => { renduCourbe(); }).observe($('#courbe'));
+    else window.addEventListener('resize', renduCourbe);
+  }
+
+  // ---------------------------------------------------------------
+  // Hors ligne (service worker), avec repli propre
+  // ---------------------------------------------------------------
+  function hors_ligne() {
+    etat.horsLigne = 'indisponible (page ouverte depuis un fichier local)';
+    if (!('serviceWorker' in navigator)) { etat.horsLigne = 'non pris en charge par ce navigateur'; return; }
+    if (!window.isSecureContext || !/^https?:$/.test(location.protocol)) return;
+    etat.horsLigne = 'en cours d’installation';
+    navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).then(() => {
+      etat.horsLigne = 'actif (l’application fonctionne sans réseau)';
+    }).catch((e) => { etat.horsLigne = 'indisponible (' + e.message + ')'; });
+  }
+
+  // ---------------------------------------------------------------
+  // Démarrage
+  // ---------------------------------------------------------------
+  async function demarrer() {
+    hors_ligne();
+    Analyseur.demarrer();
+    await Base.ouvrir();
+    try {
+      const r = await Base.lire('reglages');
+      if (r) etat.reglages = Object.assign({}, REGLAGES_DEFAUT, r);
+    } catch (e) { /* réglages par défaut */ }
+    let s = null;
+    try {
+      const id = await Base.lire('sessionCourante');
+      if (id) s = await Base.session(id);
+    } catch (e) { /* nouvelle session */ }
+    if (!s) { s = Session.creer(); Base.enregistrerSession(s).catch(() => {}); }
+    brancher();
+    await ouvrirSession(s);
+    try {
+      const h = await Base.lire('dossier');
+      if (h && h.kind === 'directory' && dossierDisponible()) etat.dossierMemorise = h;
+    } catch (e) { /* aucun dossier mémorisé */ }
+    if (!dossierDisponible()) $('#btn-dossier').title = 'Indisponible dans ce navigateur : utilisez Chrome ou Edge via http://localhost';
+    majBoutonDossier();
+    // point d'accès pour les tests automatisés de l'interface
+    window.__assistant = { etat, enfiler, demarrerSurveillance, arreterSurveillance, Base };
+  }
+  demarrer();
 })();
 </script>
 </body>

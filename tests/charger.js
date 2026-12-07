@@ -10,12 +10,12 @@ function chargerNoyau() {
   if (cache) return cache;
   const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
   const contexte = vm.createContext({ console, performance });
-  for (const id of ['noyau-fit', 'noyau-analyse']) {
+  for (const id of ['noyau-fit', 'noyau-analyse', 'noyau-ingest', 'noyau-session']) {
     const m = html.match(new RegExp('<script[^>]*id="' + id + '"[^>]*>([\\s\\S]*?)</script>'));
     if (!m) throw new Error('bloc ' + id + ' introuvable dans index.html');
     vm.runInContext(m[1], contexte, { filename: 'index.html#' + id });
   }
-  cache = { Fit: contexte.Fit, Analyse: contexte.Analyse };
+  cache = { Fit: contexte.Fit, Analyse: contexte.Analyse, Ingest: contexte.Ingest, Session: contexte.Session };
   return cache;
 }
 module.exports = { chargerNoyau };

@@ -6,7 +6,8 @@
   "license": "UNLICENSED",
   "scripts": {
     "test": "node --test",
-    "test:rapide": "node --test tests/fit.test.js tests/detection.test.js tests/generateur.test.js",
-    "images": "node outils/generateur.js --sortie images-test --serie --cas"
+    "test:rapide": "node --test tests/fit.test.js tests/detection.test.js tests/generateur.test.js tests/ingest-session.test.js",
+    "images": "node outils/generateur.js --sortie images-test --serie --cas",
+    "verifier": "node outils/verifier-interface.js"
   }
 }

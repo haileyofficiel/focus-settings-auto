@@ -42,6 +42,7 @@ fixe.
 | `piqueRelatifMin` | 0,5 | Une source dont le HFR est inférieur à la moitié du HFR médian des étoiles brillantes est plus piquée que l'optique ne le permet : c'est un pixel chaud étalé par le dématriçage ou la compression. |
 | Maximum local unique | — | Étoile double : un second maximum (image lissée 3 × 3) d'au moins 15 % du principal, séparé par une vallée de plus de la moitié de sa hauteur et de plus de 5σ. |
 | `maxComposantes` | 100 000 | Au-delà, l'analyse s'arrête : image trop bruitée ou seuil trop bas. |
+| `etoilesMin` | 3 | En dessous, la pose est en erreur et n'entre pas dans la courbe. Une ou deux « étoiles » isolées sont le plus souvent des résidus (pixel chaud, fragment de filé). La cause affichée est la cause de rejet dominante : saturation (≥ 80 % des 50 sources les plus brillantes), élongation, ou voisinage, bord et taille. |
 
 ## Mesures
 
@@ -88,3 +89,13 @@ Conventions : x est la position de bague en repères (ici, des mm de ruban
 gradué). Le réglage `sensInfini` vaut +1 si les positions croissantes vont
 vers l'infini, −1 sinon. Il ne sert qu'au libellé « vers l'infini » ou
 « vers le proche ».
+
+## Dossier surveillé
+
+| Règle | Valeur |
+|---|---|
+| Scrutation | Toutes les secondes. Le dossier choisi et ses sous-dossiers sont lus, sur 2 niveaux (dossiers datés d'EOS Utility). |
+| Fichiers pris en compte | `.jpg` ou `.jpeg`, quelle que soit la casse. Les fichiers présents au démarrage de la surveillance sont ignorés. |
+| Fichier prêt | Taille non nulle et identique sur deux lectures successives. |
+| Copie suspendue | Un fichier « stable » mais tronqué (pas de marqueur de fin JPEG) est relu à chaque scrutation pendant 10 s. Ensuite, la pose apparaît en erreur. |
+| Fichier complété ou réécrit | Si sa taille change après l'analyse, la même pose est réanalysée, sans doublon. |
